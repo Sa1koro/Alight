@@ -1,14 +1,36 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, fmtBytes, thumbUrl } from '$lib/api';
+  import { api, ops, fmtBytes, thumbUrl, type OpView } from '$lib/api';
   import { openViewer } from '$lib/viewer-state.svelte';
+  import OpDialog from '$lib/OpDialog.svelte';
 
   let data = $state<any>(null);
   let offset = $state(0);
+  let selected = $state<Record<number, boolean>>({});
+  let plan = $state<OpView | null>(null);
+  let error = $state('');
+
   async function load() {
     data = await api.duplicates(offset);
+    const s: Record<number, boolean> = {};
+    for (const g of data.groups) for (const m of g.members) s[m.file_id] = !m.suggested_keep && m.online;
+    selected = s;
   }
   onMount(load);
+
+  const chosen = $derived(Object.entries(selected).filter(([, v]) => v).map(([k]) => Number(k)));
+  const chosenBytes = $derived(
+    data ? data.groups.reduce((n: number, g: any) => n + g.size * g.members.filter((m: any) => selected[m.file_id]).length, 0) : 0
+  );
+
+  async function planIt() {
+    error = '';
+    try {
+      plan = await ops.planQuarantine(chosen, '清理完全相同的重复文件');
+    } catch (e) {
+      error = String(e);
+    }
+  }
 </script>
 
 <div class="wrap">
@@ -16,8 +38,16 @@
   {#if data}
     <p class="muted">
       找到 {data.total} 组内容完全相同的文件，多出来的副本共占 {fmtBytes(data.wasted_bytes)}。
-      当前版本只做检查，不会删除任何文件；清理（移入隔离区、可撤销）会在下一阶段加入。
+      默认勾选了建议清理的副本。清理是把文件移进所在素材文件夹的隔离区，不会删除，可以在「操作记录」里撤销。
     </p>
+    {#if data.total}
+      <div class="bar">
+        <button class="primary" disabled={!chosen.length} onclick={planIt}>
+          把选中的 {chosen.length} 个副本移入隔离区（{fmtBytes(chosenBytes)}）…
+        </button>
+        {#if error}<span class="err">{error}</span>{/if}
+      </div>
+    {/if}
     {#each data.groups as g (g.id)}
       <div class="group">
         {#if g.members[0]?.asset_id}
@@ -28,11 +58,12 @@
         <div class="members">
           <div class="muted">{fmtBytes(g.size)} × {g.members.length} 份</div>
           {#each g.members as m (m.file_id)}
-            <div class="m">
+            <label class="m">
+              <input type="checkbox" bind:checked={selected[m.file_id]} disabled={!m.online} />
               {#if m.suggested_keep}<span class="keep">建议保留</span>{:else}<span class="dup">副本</span>{/if}
               <span class="mono">{m.path}</span>
               {#if !m.online}<span class="off">离线</span>{/if}
-            </div>
+            </label>
           {/each}
         </div>
       </div>
@@ -49,14 +80,20 @@
   {/if}
 </div>
 
+{#if plan}
+  <OpDialog {plan} onclose={(changed) => { plan = null; if (changed) load(); }} />
+{/if}
+
 <style>
   .wrap { max-width: 1100px; padding: 24px 32px; }
   h1 { font-size: 22px; margin: 0 0 8px; }
+  .bar { position: sticky; top: 0; background: var(--bg); padding: 8px 0; display: flex; gap: 12px; align-items: center; z-index: 1; }
+  .err { color: var(--bad); }
   .group { display: flex; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--line); }
   .thumb { padding: 0; border: 0; width: 120px; height: 90px; flex: none; background: var(--panel-2); }
   .thumb img { width: 100%; height: 100%; object-fit: cover; }
   .members { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-  .m { display: flex; gap: 8px; align-items: baseline; }
+  .m { display: flex; gap: 8px; align-items: baseline; cursor: pointer; }
   .mono { word-break: break-all; }
   .keep, .dup { font-size: 11px; padding: 0 6px; border-radius: 3px; flex: none; }
   .keep { background: var(--good); color: #000; } .dup { background: var(--panel-2); color: var(--muted); }

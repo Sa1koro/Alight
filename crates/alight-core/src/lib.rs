@@ -2,17 +2,19 @@
 //!
 //! Safety rule for the whole crate: everything here only READS the user's media
 //! volumes. The only writes go to the library directory (database + caches).
-//! Moving or deleting media files will live in a separate `ops` module that goes
-//! through a planned, journaled, undoable operation.
+//! Moving or "deleting" (quarantining) media files happens only in `ops`, through a
+//! planned, journaled, undoable operation.
 
 pub mod dates;
 pub mod db;
 pub mod dedupe;
+pub mod fsops;
 pub mod grouping;
 pub mod hashing;
 pub mod library;
 pub mod media;
 pub mod metadata;
+pub mod ops;
 pub mod paths;
 pub mod progress;
 pub mod scanner;

@@ -25,6 +25,8 @@ pub struct Library {
     pub db_path: PathBuf,
     pub cache_dir: PathBuf,
     pub progress: Arc<Progress>,
+    /// Serialises disk-changing operations.
+    pub(crate) ops_lock: Mutex<()>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -45,6 +47,7 @@ impl Library {
             db_path: dir.join("library.db"),
             cache_dir: dir.join("cache"),
             progress: Arc::new(Progress::default()),
+            ops_lock: Mutex::new(()),
         };
         std::fs::create_dir_all(&lib.cache_dir)?;
         db::open(&lib.db_path)?;
@@ -364,7 +367,7 @@ impl Library {
         Ok(())
     }
 
-    fn regroup_dir(&self, conn: &mut Connection, mount: Option<&Path>, vid: i64, dir: &str) -> Result<()> {
+    pub(crate) fn regroup_dir(&self, conn: &mut Connection, mount: Option<&Path>, vid: i64, dir: &str) -> Result<()> {
         struct Loaded {
             row: FileRow,
             ex: Extracted,
@@ -653,7 +656,7 @@ impl Library {
 }
 
 /// `\\?\C:\x` -> `C:\x` so paths match what users and GetVolumePathName expect.
-fn strip_verbatim(p: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     match s.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),

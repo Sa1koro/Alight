@@ -118,3 +118,67 @@ export const kindLabel: Record<string, string> = {
   audio: '音频',
   other: '其他'
 };
+
+export type OpItem = {
+  seq: number;
+  file_id: number | null;
+  src: string;
+  dst: string;
+  size: number;
+  status: string;
+  error: string | null;
+};
+export type OpView = {
+  id: number;
+  kind: string;
+  status: string;
+  undo_of: number | null;
+  note: string | null;
+  created_at: string;
+  finished_at: string | null;
+  items: OpItem[];
+  problems: { file_id: number | null; path: string; reason: string }[];
+  total_bytes: number;
+};
+export type OpSummary = Omit<OpView, 'items' | 'problems' | 'total_bytes'> & {
+  files: number;
+  done: number;
+  failed: number;
+  bytes: number;
+};
+
+const post = <T>(url: string, body?: unknown) =>
+  req<T>(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+
+export const ops = {
+  planQuarantine: (file_ids: number[], note?: string) => post<OpView>('/api/ops/quarantine-duplicates', { file_ids, note }),
+  planMove: (asset_ids: number[], dest: string, note?: string) => post<OpView>('/api/ops/move', { asset_ids, dest, note }),
+  list: () => req<OpSummary[]>('/api/ops'),
+  get: (id: number) => req<OpView>(`/api/ops/${id}`),
+  execute: (id: number) => post<OpView>(`/api/ops/${id}/execute`),
+  undo: (id: number) => post<OpView>(`/api/ops/${id}/undo`),
+  discard: (id: number) => post(`/api/ops/${id}/discard`)
+};
+
+export const opKindLabel: Record<string, string> = { quarantine: '移入隔离区', move: '移动', undo: '撤销' };
+export const opStatusLabel: Record<string, string> = {
+  planned: '待确认',
+  running: '执行中',
+  done: '已完成',
+  partial: '部分完成',
+  failed: '失败',
+  undone: '已撤销',
+  discarded: '已取消'
+};
+export const itemStatusLabel: Record<string, string> = {
+  planned: '待执行',
+  in_progress: '执行中',
+  done: '完成',
+  skipped: '已跳过',
+  failed: '失败',
+  undone: '已撤销'
+};

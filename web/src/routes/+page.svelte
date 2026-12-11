@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type Month, type TimelineAsset } from '$lib/api';
+  import { api, ops, type Month, type OpView, type Root, type TimelineAsset } from '$lib/api';
+  import OpDialog from '$lib/OpDialog.svelte';
   import { justify } from '$lib/justify';
   import Tile from '$lib/Tile.svelte';
   import { openViewer } from '$lib/viewer-state.svelte';
@@ -56,6 +57,57 @@
   const allIds = $derived(months.flatMap((m) => (loaded[m.month] ?? []).map((a) => a.id)));
   const years = $derived([...new Set(months.map((m) => m.month.slice(0, 4)))]);
 
+  // Selection: click the corner check (or Ctrl/Shift-click) to select; Shift extends a range.
+  let selected = $state(new Set<number>());
+  let lastPick: number | null = null;
+  const selecting = $derived(selected.size > 0);
+  function toggle(id: number, shift: boolean) {
+    const next = new Set(selected);
+    if (shift && lastPick !== null) {
+      const a = allIds.indexOf(lastPick);
+      const b = allIds.indexOf(id);
+      if (a >= 0 && b >= 0) for (const x of allIds.slice(Math.min(a, b), Math.max(a, b) + 1)) next.add(x);
+    } else if (next.has(id)) next.delete(id);
+    else next.add(id);
+    lastPick = id;
+    selected = next;
+  }
+  function clearSel() {
+    selected = new Set();
+    lastPick = null;
+  }
+
+  let moveOpen = $state(false);
+  let dest = $state('');
+  let note = $state('');
+  let roots = $state<Root[]>([]);
+  let planning = $state(false);
+  let moveError = $state('');
+  let plan = $state<OpView | null>(null);
+  async function openMove() {
+    moveOpen = true;
+    moveError = '';
+    roots = await api.roots().catch(() => []);
+    if (!dest && roots.length) dest = roots[0].path;
+  }
+  async function planMove() {
+    planning = true;
+    moveError = '';
+    try {
+      plan = await ops.planMove([...selected], dest.trim(), note.trim() || undefined);
+      moveOpen = false;
+    } catch (e) {
+      moveError = String(e);
+    }
+    planning = false;
+  }
+  async function reloadLoaded() {
+    months = await api.months();
+    const keys = Object.keys(loaded);
+    loaded = {};
+    for (const k of keys) load(k);
+  }
+
   function monthTitle(ym: string) {
     if (ym === 'unknown') return '未知时间';
     const [y, m] = ym.split('-');
@@ -74,6 +126,14 @@
 
 <div class="page">
   <div class="content" bind:clientWidth={width}>
+    {#if selecting}
+      <div class="selbar">
+        <button onclick={clearSel}>✕</button>
+        <span>已选 <b>{selected.size}</b> 项</span>
+        <span class="grow"></span>
+        <button class="primary" onclick={openMove}>移动到文件夹…</button>
+      </div>
+    {/if}
     {#if error}
       <p class="muted">无法连接后台服务：{error}</p>
     {:else if ready && months.length === 0}
@@ -91,7 +151,13 @@
             {#each justify(d.items, width - 8, ROW_H) as row}
               <div class="row">
                 {#each row as t (t.a.id)}
-                  <Tile tile={t} onopen={(id) => openViewer(id, allIds)} />
+                  <Tile
+                    tile={t}
+                    onopen={(id) => openViewer(id, allIds)}
+                    selected={selected.has(t.a.id)}
+                    {selecting}
+                    ontoggle={toggle}
+                  />
                 {/each}
               </div>
             {/each}
@@ -109,7 +175,48 @@
   {/if}
 </div>
 
+{#if moveOpen}
+  <div class="backdrop">
+    <div class="dialog">
+      <h2>移动 {selected.size} 项到文件夹</h2>
+      <p class="muted">
+        目标文件夹必须在已添加的素材文件夹里，且和原文件在同一块硬盘上。Live Photo、RAW+JPG、XMP 等配套文件会一起移动；
+        同名不会覆盖，会自动加 (1)、(2)。下一步会先列出计划，确认后才动硬盘。
+      </p>
+      <label>目标文件夹<input bind:value={dest} list="roots" placeholder="例如 E:\照片\2023 旅行" /></label>
+      <datalist id="roots">{#each roots as r}<option value={r.path}></option>{/each}</datalist>
+      <label>备注（可选）<input bind:value={note} placeholder="例如 整理 2023 年旅行照片" /></label>
+      {#if moveError}<p class="bad">{moveError}</p>{/if}
+      <div class="actions">
+        <button onclick={() => (moveOpen = false)}>取消</button>
+        <button class="primary" disabled={planning || !dest.trim()} onclick={planMove}>生成计划</button>
+      </div>
+    </div>
+  </div>
+{/if}
+{#if plan}
+  <OpDialog
+    {plan}
+    onclose={(changed) => {
+      plan = null;
+      if (changed) {
+        clearSel();
+        reloadLoaded();
+      }
+    }}
+  />
+{/if}
+
 <style>
+  .selbar { position: sticky; top: 0; z-index: 2; display: flex; gap: 12px; align-items: center; padding: 8px 12px;
+    margin: 0 -16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .selbar .grow { flex: 1; }
+  .backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: grid; place-items: center; z-index: 50; }
+  .dialog { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 20px; width: min(560px, 92vw); }
+  .dialog label { display: block; margin: 12px 0; font-size: 13px; color: var(--muted); }
+  .dialog input { display: block; width: 100%; margin-top: 4px; box-sizing: border-box; }
+  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .bad { color: var(--bad); }
   .page { display: flex; }
   .content { flex: 1; min-width: 0; padding: 8px 16px 64px; }
   section h2 { font-size: 18px; font-weight: 600; margin: 20px 0 4px; }

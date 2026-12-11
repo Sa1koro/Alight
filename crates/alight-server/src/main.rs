@@ -1,8 +1,7 @@
 //! Alight local server: JSON API + the web UI.
 //!
-//! Listens on 127.0.0.1 by default. Every endpoint here is read-only with respect
-//! to media volumes; disk-changing operations will arrive as planned, journaled
-//! operations in a later phase.
+//! Listens on 127.0.0.1 by default. Only the /api/ops endpoints change media
+//! folders, and only through planned, journaled, undoable operations.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -68,6 +67,11 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let lib = Arc::new(Library::open(&args.library)?);
     tracing::info!("library: {}", lib.dir.display());
+    match lib.recover_ops() {
+        Ok(ids) if !ids.is_empty() => tracing::warn!("resumed interrupted operations: {ids:?}"),
+        Ok(_) => {}
+        Err(e) => tracing::error!("could not resume interrupted operations: {e:#}"),
+    }
     tracing::info!(
         "exiftool: {:?}, ffmpeg: {:?}",
         alight_core::tools::exiftool(),
@@ -89,6 +93,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/files/{id}/content", get(file_content))
         .route("/api/duplicates", get(duplicates))
         .route("/api/map/points", get(map_points))
+        .route("/api/ops", get(list_ops))
+        .route("/api/ops/quarantine-duplicates", post(plan_quarantine))
+        .route("/api/ops/move", post(plan_move))
+        .route("/api/ops/{id}", get(op_view))
+        .route("/api/ops/{id}/execute", post(op_execute))
+        .route("/api/ops/{id}/undo", post(op_undo))
+        .route("/api/ops/{id}/discard", post(op_discard))
         .with_state(lib.clone());
 
     let app = match web_dir {
@@ -129,12 +140,14 @@ async fn status(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
         let c = l.conn()?;
         let q = |sql: &str| -> anyhow::Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };
         Ok(json!({
-            "assets": q("SELECT COUNT(*) FROM asset")?,
+            "assets": q(&format!("SELECT COUNT(*) FROM asset a WHERE {VISIBLE}"))?,
             "files": q("SELECT COUNT(*) FROM file WHERE state = 'present'")?,
             "missing_files": q("SELECT COUNT(*) FROM file WHERE state = 'missing'")?,
             "duplicate_groups": q("SELECT COUNT(*) FROM dup_group")?,
             "with_gps": q("SELECT COUNT(*) FROM asset WHERE latitude IS NOT NULL")?,
             "thumbs_failed": q("SELECT COUNT(*) FROM asset WHERE thumb_status = 'failed'")?,
+            "quarantined_files": q("SELECT COUNT(*) FROM file WHERE state = 'quarantined'")?,
+            "quarantined_bytes": q("SELECT COALESCE(SUM(size), 0) FROM file WHERE state = 'quarantined'")?,
         }))
     })
     .await?;
@@ -459,4 +472,55 @@ async fn map_points(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
     })
     .await?;
     Ok(Json(v))
+}
+
+// ---------- disk-changing operations (plan -> execute -> undo) ----------
+
+#[derive(Deserialize)]
+struct QuarantineReq {
+    file_ids: Vec<i64>,
+    note: Option<String>,
+}
+
+async fn plan_quarantine(State(lib): State<AppState>, Json(b): Json<QuarantineReq>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || lib.plan_quarantine(&b.file_ids, true, b.note.as_deref())).await?;
+    Ok(Json(json!(v)))
+}
+
+#[derive(Deserialize)]
+struct MoveReq {
+    asset_ids: Vec<i64>,
+    dest: String,
+    note: Option<String>,
+}
+
+async fn plan_move(State(lib): State<AppState>, Json(b): Json<MoveReq>) -> ApiResult<Json<Value>> {
+    let v =
+        blocking(move || lib.plan_move(&b.asset_ids, std::path::Path::new(b.dest.trim()), b.note.as_deref())).await?;
+    Ok(Json(json!(v)))
+}
+
+async fn list_ops(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || lib.list_ops(200)).await?;
+    Ok(Json(json!(v)))
+}
+
+async fn op_view(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || lib.op_view(id)).await?;
+    Ok(Json(json!(v)))
+}
+
+async fn op_execute(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || lib.execute_op(id)).await?;
+    Ok(Json(json!(v)))
+}
+
+async fn op_undo(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || lib.undo_op(id)).await?;
+    Ok(Json(json!(v)))
+}
+
+async fn op_discard(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    blocking(move || lib.discard_op(id)).await?;
+    Ok(Json(json!({ "ok": true })))
 }
