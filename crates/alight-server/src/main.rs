@@ -1,0 +1,462 @@
+//! Alight local server: JSON API + the web UI.
+//!
+//! Listens on 127.0.0.1 by default. Every endpoint here is read-only with respect
+//! to media volumes; disk-changing operations will arrive as planned, journaled
+//! operations in a later phase.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context;
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use clap::Parser;
+use alight_core::Library;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use tower_http::services::{ServeDir, ServeFile};
+
+#[derive(Parser)]
+#[command(name = "alight-server", about = "Alight local media library server")]
+struct Args {
+    /// Library folder for the database and caches (put it on an SSD).
+    #[arg(long, default_value = "library-data")]
+    library: PathBuf,
+    /// Address to listen on. Keep 127.0.0.1 unless you want LAN access.
+    #[arg(long, default_value = "127.0.0.1:7878")]
+    listen: SocketAddr,
+    /// Built web UI folder (web/build).
+    #[arg(long)]
+    web: Option<PathBuf>,
+}
+
+type AppState = Arc<Library>;
+
+struct ApiError(anyhow::Error);
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        ApiError(e.into())
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("{:#}", self.0) })),
+        )
+            .into_response()
+    }
+}
+type ApiResult<T> = Result<T, ApiError>;
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> ApiResult<T> {
+    Ok(tokio::task::spawn_blocking(f).await??)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let args = Args::parse();
+    let lib = Arc::new(Library::open(&args.library)?);
+    tracing::info!("library: {}", lib.dir.display());
+    tracing::info!(
+        "exiftool: {:?}, ffmpeg: {:?}",
+        alight_core::tools::exiftool(),
+        alight_core::tools::ffmpeg()
+    );
+
+    let web_dir = args.web.clone().or_else(default_web_dir);
+    let api = Router::new()
+        .route("/api/status", get(status))
+        .route("/api/roots", get(list_roots).post(add_root))
+        .route("/api/roots/{id}", axum::routing::delete(remove_root))
+        .route("/api/scan", post(start_scan))
+        .route("/api/scan/cancel", post(cancel_scan))
+        .route("/api/timeline/months", get(months))
+        .route("/api/timeline/month/{ym}", get(month_assets))
+        .route("/api/assets/{id}", get(asset_detail))
+        .route("/api/assets/{id}/thumb", get(asset_thumb))
+        .route("/api/assets/{id}/view", get(asset_view))
+        .route("/api/files/{id}/content", get(file_content))
+        .route("/api/duplicates", get(duplicates))
+        .route("/api/map/points", get(map_points))
+        .with_state(lib.clone());
+
+    let app = match web_dir {
+        Some(dir) => {
+            tracing::info!("web ui: {}", dir.display());
+            let index = dir.join("index.html");
+            api.fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(index)))
+        }
+        None => {
+            tracing::warn!("web ui not found; build it with `pnpm -C web build` or pass --web");
+            api
+        }
+    };
+
+    let listener = tokio::net::TcpListener::bind(args.listen)
+        .await
+        .context("binding listen address")?;
+    tracing::info!("open http://{}", args.listen);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn default_web_dir() -> Option<PathBuf> {
+    let mut cands = vec![PathBuf::from("web/build")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            cands.insert(0, d.join("web"));
+        }
+    }
+    cands.into_iter().find(|d| d.join("index.html").is_file())
+}
+
+// ---------- status, roots, scanning ----------
+
+async fn status(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let l = lib.clone();
+    let counts = blocking(move || {
+        let c = l.conn()?;
+        let q = |sql: &str| -> anyhow::Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };
+        Ok(json!({
+            "assets": q("SELECT COUNT(*) FROM asset")?,
+            "files": q("SELECT COUNT(*) FROM file WHERE state = 'present'")?,
+            "missing_files": q("SELECT COUNT(*) FROM file WHERE state = 'missing'")?,
+            "duplicate_groups": q("SELECT COUNT(*) FROM dup_group")?,
+            "with_gps": q("SELECT COUNT(*) FROM asset WHERE latitude IS NOT NULL")?,
+            "thumbs_failed": q("SELECT COUNT(*) FROM asset WHERE thumb_status = 'failed'")?,
+        }))
+    })
+    .await?;
+    Ok(Json(json!({
+        "progress": lib.progress.snapshot(),
+        "counts": counts,
+        "tools": {
+            "exiftool": alight_core::tools::exiftool().map(|p| p.display().to_string()),
+            "ffmpeg": alight_core::tools::ffmpeg().map(|p| p.display().to_string()),
+        }
+    })))
+}
+
+async fn list_roots(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let roots = blocking(move || lib.roots()).await?;
+    Ok(Json(json!(roots)))
+}
+
+#[derive(Deserialize)]
+struct AddRoot {
+    path: String,
+}
+
+async fn add_root(State(lib): State<AppState>, Json(body): Json<AddRoot>) -> ApiResult<Json<Value>> {
+    let id = blocking(move || lib.add_root(std::path::Path::new(body.path.trim()))).await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn remove_root(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    blocking(move || lib.remove_root(id)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn start_scan(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    if !lib.progress.try_start() {
+        return Ok(Json(json!({ "started": false, "reason": "already running" })));
+    }
+    std::thread::spawn(move || {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lib.run_pipeline()));
+        match run {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => lib.progress.error(format!("{e:#}")),
+            Err(_) => lib.progress.error("索引过程中出现内部错误，请查看日志".into()),
+        }
+        lib.progress.finish();
+    });
+    Ok(Json(json!({ "started": true })))
+}
+
+async fn cancel_scan(State(lib): State<AppState>) -> Json<Value> {
+    lib.progress.request_cancel();
+    Json(json!({ "ok": true }))
+}
+
+// ---------- timeline ----------
+
+const VISIBLE: &str = "a.hidden = 0 AND EXISTS (SELECT 1 FROM file f WHERE f.asset_id = a.id AND f.state = 'present')";
+
+async fn months(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let rows = blocking(move || {
+        let c = lib.conn()?;
+        let mut st = c.prepare(&format!(
+            "SELECT substr(a.taken_at_local, 1, 7) AS m, COUNT(*) FROM asset a WHERE {VISIBLE}
+             GROUP BY m ORDER BY m DESC"
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok(json!({ "month": r.get::<_, Option<String>>(0)?.unwrap_or_else(|| "unknown".into()), "count": r.get::<_, i64>(1)? }))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await?;
+    Ok(Json(json!(rows)))
+}
+
+#[derive(Serialize)]
+struct TimelineAsset {
+    id: i64,
+    kind: String,
+    taken: Option<String>,
+    date_source: Option<String>,
+    w: Option<i64>,
+    h: Option<i64>,
+    duration_ms: Option<i64>,
+    thumb: bool,
+    favorite: bool,
+    online: bool,
+}
+
+async fn month_assets(State(lib): State<AppState>, Path(ym): Path<String>) -> ApiResult<Json<Value>> {
+    let rows = blocking(move || {
+        let c = lib.conn()?;
+        let mut st = c.prepare(&format!(
+            "SELECT a.id, a.kind, a.taken_at_local, a.date_source, a.width, a.height, a.orientation, a.duration_ms,
+                    a.thumb_status, a.favorite, v.online
+             FROM asset a LEFT JOIN file pf ON pf.id = a.primary_file_id LEFT JOIN volume v ON v.id = pf.volume_id
+             WHERE {VISIBLE} AND substr(a.taken_at_local, 1, 7) = ?1
+             ORDER BY a.taken_at_local DESC, a.id DESC"
+        ))?;
+        let rows = st.query_map([ym], |r| {
+            let (mut w, mut h): (Option<i64>, Option<i64>) = (r.get(4)?, r.get(5)?);
+            let o: Option<i64> = r.get(6)?;
+            if matches!(o, Some(5..=8)) {
+                std::mem::swap(&mut w, &mut h);
+            }
+            Ok(TimelineAsset {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                taken: r.get(2)?,
+                date_source: r.get(3)?,
+                w,
+                h,
+                duration_ms: r.get(7)?,
+                thumb: r.get::<_, String>(8)? == "ok",
+                favorite: r.get::<_, i64>(9)? != 0,
+                online: r.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await?;
+    Ok(Json(json!(rows)))
+}
+
+// ---------- assets and files ----------
+
+async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        let c = lib.conn()?;
+        let asset: Value = c.query_row(
+            "SELECT id, kind, taken_at_utc, taken_at_local, tz_offset_min, date_source, date_confidence, width, height,
+                    orientation, duration_ms, latitude, longitude, altitude, make, model, lens, rating, favorite,
+                    primary_file_id, thumb_status
+             FROM asset WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?,
+                    "taken_at_utc": r.get::<_, Option<String>>(2)?, "taken_at_local": r.get::<_, Option<String>>(3)?,
+                    "tz_offset_min": r.get::<_, Option<i64>>(4)?, "date_source": r.get::<_, Option<String>>(5)?,
+                    "date_confidence": r.get::<_, i64>(6)?, "width": r.get::<_, Option<i64>>(7)?,
+                    "height": r.get::<_, Option<i64>>(8)?, "orientation": r.get::<_, Option<i64>>(9)?,
+                    "duration_ms": r.get::<_, Option<i64>>(10)?, "latitude": r.get::<_, Option<f64>>(11)?,
+                    "longitude": r.get::<_, Option<f64>>(12)?, "altitude": r.get::<_, Option<f64>>(13)?,
+                    "make": r.get::<_, Option<String>>(14)?, "model": r.get::<_, Option<String>>(15)?,
+                    "lens": r.get::<_, Option<String>>(16)?, "rating": r.get::<_, i64>(17)?,
+                    "favorite": r.get::<_, i64>(18)? != 0, "primary_file_id": r.get::<_, Option<i64>>(19)?,
+                    "thumb_status": r.get::<_, String>(20)?,
+                }))
+            },
+        )?;
+        let mut st = c.prepare(
+            "SELECT f.id, f.rel_path, f.name, f.ext, f.media_class, f.role, f.size, f.mtime, f.state, v.last_mount,
+                    v.label, v.online, m.json
+             FROM file f JOIN volume v ON v.id = f.volume_id LEFT JOIN metadata_raw m ON m.file_id = f.id
+             WHERE f.asset_id = ?1 ORDER BY f.role = 'primary' DESC, f.name",
+        )?;
+        let files = st
+            .query_map([id], |r| {
+                let mount: Option<String> = r.get(9)?;
+                let rel: String = r.get(1)?;
+                let full = mount
+                    .map(|m| {
+                        alight_core::paths::join(std::path::Path::new(&m), &rel)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .unwrap_or(rel.clone());
+                let meta: Option<String> = r.get(12)?;
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?, "path": full, "name": r.get::<_, String>(2)?,
+                    "ext": r.get::<_, String>(3)?, "media_class": r.get::<_, String>(4)?,
+                    "role": r.get::<_, Option<String>>(5)?, "size": r.get::<_, i64>(6)?,
+                    "mtime": r.get::<_, String>(7)?, "state": r.get::<_, String>(8)?,
+                    "volume_label": r.get::<_, Option<String>>(10)?, "online": r.get::<_, i64>(11)? != 0,
+                    "metadata": meta.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({ "asset": asset, "files": files }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+fn jpeg_file(path: PathBuf) -> Response {
+    match std::fs::read(&path) {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "private, max-age=86400"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn asset_thumb(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Response> {
+    let path = blocking(move || {
+        let c = lib.conn()?;
+        let p: Option<Option<String>> = c
+            .query_row("SELECT thumb_path FROM asset WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        Ok(p.flatten().map(|rel| lib.cache_dir.join(rel)))
+    })
+    .await?;
+    Ok(match path {
+        Some(p) => jpeg_file(p),
+        None => StatusCode::NOT_FOUND.into_response(),
+    })
+}
+
+const BROWSER_IMAGES: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp", "avif"];
+
+async fn asset_view(State(lib): State<AppState>, Path(id): Path<i64>, req: Request) -> ApiResult<Response> {
+    let l = lib.clone();
+    let direct = blocking(move || {
+        let c = l.conn()?;
+        let row: Option<(i64, String, Option<i64>)> = c
+            .query_row(
+                "SELECT f.id, f.ext, a.orientation FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        // Browsers honour EXIF orientation for JPEG themselves, so originals are fine to send.
+        Ok(match row {
+            Some((fid, ext, _)) if BROWSER_IMAGES.contains(&ext.as_str()) => l.file_path(&c, fid)?,
+            _ => None,
+        })
+    })
+    .await?;
+    if let Some(p) = direct {
+        return Ok(ServeFile::new(p).oneshot(req).await?.into_response());
+    }
+    let preview = blocking(move || lib.preview(id)).await?;
+    Ok(jpeg_file(preview))
+}
+
+async fn file_content(State(lib): State<AppState>, Path(id): Path<i64>, req: Request) -> ApiResult<Response> {
+    let path = blocking(move || {
+        let c = lib.conn()?;
+        lib.file_path(&c, id)
+    })
+    .await?;
+    let Some(path) = path else {
+        return Ok((StatusCode::NOT_FOUND, "硬盘未连接").into_response());
+    };
+    let mut resp = ServeFile::new(path).oneshot(req).await?.map(Body::new);
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, "private, max-age=3600".parse().unwrap());
+    Ok(resp)
+}
+
+// ---------- duplicates and map ----------
+
+#[derive(Deserialize)]
+struct Paging {
+    #[serde(default)]
+    offset: i64,
+    #[serde(default = "default_limit")]
+    limit: i64,
+}
+fn default_limit() -> i64 {
+    100
+}
+
+async fn duplicates(State(lib): State<AppState>, Query(pg): Query<Paging>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        let c = lib.conn()?;
+        let total: i64 = c.query_row("SELECT COUNT(*) FROM dup_group", [], |r| r.get(0))?;
+        let wasted: i64 = c.query_row(
+            "SELECT COALESCE(SUM(g.size * (SELECT COUNT(*) - 1 FROM dup_member m WHERE m.group_id = g.id)), 0) FROM dup_group g",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut gs = c.prepare("SELECT id, kind, size FROM dup_group ORDER BY size DESC LIMIT ?1 OFFSET ?2")?;
+        let groups: Vec<(i64, String, i64)> = gs
+            .query_map(params![pg.limit, pg.offset], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut ms = c.prepare(
+            "SELECT f.id, f.asset_id, f.rel_path, f.mtime, v.last_mount, v.label, v.online, m.suggested_keep, m.reason
+             FROM dup_member m JOIN file f ON f.id = m.file_id JOIN volume v ON v.id = f.volume_id
+             WHERE m.group_id = ?1 ORDER BY m.suggested_keep DESC, f.rel_path",
+        )?;
+        let mut out = Vec::new();
+        for (gid, kind, size) in groups {
+            let members = ms
+                .query_map([gid], |r| {
+                    let mount: Option<String> = r.get(4)?;
+                    let rel: String = r.get(2)?;
+                    Ok(json!({
+                        "file_id": r.get::<_, i64>(0)?, "asset_id": r.get::<_, Option<i64>>(1)?,
+                        "path": mount.map(|m| alight_core::paths::join(std::path::Path::new(&m), &rel).to_string_lossy().into_owned()).unwrap_or(rel),
+                        "mtime": r.get::<_, String>(3)?, "volume_label": r.get::<_, Option<String>>(5)?,
+                        "online": r.get::<_, i64>(6)? != 0, "suggested_keep": r.get::<_, i64>(7)? != 0,
+                        "reason": r.get::<_, Option<String>>(8)?,
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            out.push(json!({ "id": gid, "kind": kind, "size": size, "members": members }));
+        }
+        Ok(json!({ "total": total, "wasted_bytes": wasted, "groups": out }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn map_points(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        let c = lib.conn()?;
+        let mut st = c.prepare(&format!(
+            "SELECT a.id, a.latitude, a.longitude FROM asset a WHERE {VISIBLE} AND a.latitude IS NOT NULL"
+        ))?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(json!([r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?]))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!(rows))
+    })
+    .await?;
+    Ok(Json(v))
+}

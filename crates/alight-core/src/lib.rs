@@ -1,0 +1,23 @@
+//! Alight core: in-place media library indexing.
+//!
+//! Safety rule for the whole crate: everything here only READS the user's media
+//! volumes. The only writes go to the library directory (database + caches).
+//! Moving or deleting media files will live in a separate `ops` module that goes
+//! through a planned, journaled, undoable operation.
+
+pub mod dates;
+pub mod db;
+pub mod dedupe;
+pub mod grouping;
+pub mod hashing;
+pub mod library;
+pub mod media;
+pub mod metadata;
+pub mod paths;
+pub mod progress;
+pub mod scanner;
+pub mod thumbs;
+pub mod tools;
+pub mod volume;
+
+pub use library::Library;

@@ -1,0 +1,120 @@
+export type Month = { month: string; count: number };
+export type TimelineAsset = {
+  id: number;
+  kind: string;
+  taken: string | null;
+  date_source: string | null;
+  w: number | null;
+  h: number | null;
+  duration_ms: number | null;
+  thumb: boolean;
+  favorite: boolean;
+  online: boolean;
+};
+export type FileInfo = {
+  id: number;
+  path: string;
+  name: string;
+  ext: string;
+  media_class: string;
+  role: string | null;
+  size: number;
+  mtime: string;
+  state: string;
+  volume_label: string | null;
+  online: boolean;
+  metadata: Record<string, unknown> | null;
+};
+export type AssetDetail = {
+  asset: Record<string, any>;
+  files: FileInfo[];
+};
+export type Progress = {
+  running: boolean;
+  stage: string;
+  done: number;
+  total: number;
+  last_error: string | null;
+  log: string[];
+};
+export type Status = {
+  progress: Progress;
+  counts: Record<string, number>;
+  tools: { exiftool: string | null; ffmpeg: string | null };
+};
+export type Root = {
+  id: number;
+  path: string;
+  volume_label: string | null;
+  online: boolean;
+  files: number;
+  last_scan_at: string | null;
+};
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const r = await fetch(url, init);
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((body as any).error ?? r.statusText);
+  return body as T;
+}
+
+export const api = {
+  status: () => req<Status>('/api/status'),
+  months: () => req<Month[]>('/api/timeline/months'),
+  month: (ym: string) => req<TimelineAsset[]>(`/api/timeline/month/${ym}`),
+  asset: (id: number) => req<AssetDetail>(`/api/assets/${id}`),
+  roots: () => req<Root[]>('/api/roots'),
+  addRoot: (path: string) =>
+    req<{ id: number }>('/api/roots', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path })
+    }),
+  removeRoot: (id: number) => req('/api/roots/' + id, { method: 'DELETE' }),
+  scan: () => req<{ started: boolean }>('/api/scan', { method: 'POST' }),
+  cancel: () => req('/api/scan/cancel', { method: 'POST' }),
+  duplicates: (offset = 0) => req<any>(`/api/duplicates?offset=${offset}&limit=100`),
+  mapPoints: () => req<[number, number, number][]>('/api/map/points')
+};
+
+export const thumbUrl = (id: number) => `/api/assets/${id}/thumb`;
+export const viewUrl = (id: number) => `/api/assets/${id}/view`;
+export const fileUrl = (id: number) => `/api/files/${id}/content`;
+
+export function fmtBytes(n: number): string {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+}
+
+export function fmtDuration(ms: number | null): string {
+  if (!ms) return '';
+  const s = Math.round(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+export const dateSourceLabel: Record<string, string> = {
+  exif_offset: 'EXIF（含时区）',
+  exif: 'EXIF',
+  exif_create: 'EXIF 创建时间',
+  quicktime: '视频元数据（含时区）',
+  quicktime_utc: '视频元数据（UTC）',
+  sidecar: '旁车文件',
+  filename: '文件名',
+  filename_date: '文件名（仅日期）',
+  filename_epoch: '文件名时间戳',
+  mtime: '文件修改时间（不可靠）'
+};
+
+export const kindLabel: Record<string, string> = {
+  photo: '照片',
+  video: '视频',
+  live: '动态照片',
+  pano360: '360 全景',
+  audio: '音频',
+  other: '其他'
+};

@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm -C web install --frozen-lockfile
+      - run: pnpm -C web check
+      - run: pnpm -C web build
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p alight-server
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm -C web install --frozen-lockfile
+      - run: pnpm -C web build
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist/Alight | Out-Null
+          Copy-Item target/release/alight-server.exe dist/Alight/
+          Copy-Item -Recurse web/build dist/Alight/web
+          Copy-Item packaging/windows/start.bat dist/Alight/
+          Copy-Item packaging/windows/README.txt dist/Alight/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Alight-windows
+          path: dist/Alight
