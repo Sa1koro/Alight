@@ -59,6 +59,13 @@ fn decode(src: &Source, edge: u32) -> Result<DynamicImage> {
             orient(&mut img, src.orientation);
             Ok(img)
         }
+        MediaClass::ImageSpecial if is_float_hdr(src.path) => {
+            // Radiance .hdr / OpenEXR: decode as linear float and tone-map, FFmpeg as fallback.
+            match decode_float(src.path) {
+                Ok(img) => Ok(tone_map(&img)),
+                Err(_) => ffmpeg_frame(src.path, edge, false),
+            }
+        }
         MediaClass::Raw | MediaClass::ImageSpecial => {
             // Embedded previews first (fast, already rendered by the camera).
             for tag in ["-JpgFromRaw", "-PreviewImage", "-OtherImage"] {
@@ -93,9 +100,85 @@ fn decode(src: &Source, edge: u32) -> Result<DynamicImage> {
     }
 }
 
+fn is_float_hdr(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("hdr") || e.eq_ignore_ascii_case("exr"))
+        .unwrap_or(false)
+}
+
+fn decode_float(path: &Path) -> Result<DynamicImage> {
+    let mut bytes = std::fs::read(path)?;
+    // Some tools write the older "#?RGBE" magic; decoders only accept "#?RADIANCE".
+    if let Some(end) = radiance_alias_len(&bytes) {
+        bytes.splice(..end, b"#?RADIANCE".iter().copied());
+    }
+    Ok(ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.decode()?)
+}
+
+/// Length of a non-standard Radiance magic line (without its newline), if present.
+fn radiance_alias_len(b: &[u8]) -> Option<usize> {
+    if !b.starts_with(b"#?") || b.starts_with(b"#?RADIANCE") {
+        return None;
+    }
+    let nl = b.iter().take(64).position(|&c| c == b'\n')?;
+    let magic = &b[2..nl];
+    (!magic.is_empty() && magic.iter().all(|c| c.is_ascii_alphanumeric())).then_some(nl)
+}
+
+/// Linear scene-referred float pixels to display sRGB-ish 8-bit: Reinhard + gamma 2.2.
+/// Exposure is set so the log-average luminance lands at middle grey.
+pub fn tone_map(img: &DynamicImage) -> DynamicImage {
+    let f = img.to_rgb32f();
+    let (w, h) = f.dimensions();
+    let px = f.as_raw();
+    let mut log_sum = 0.0f64;
+    let mut n = 0u64;
+    for c in px.chunks_exact(3).step_by(7) {
+        let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        if l.is_finite() && l >= 0.0 {
+            log_sum += (1e-4 + l as f64).ln();
+            n += 1;
+        }
+    }
+    let avg = if n > 0 { (log_sum / n as f64).exp() as f32 } else { 0.18 };
+    let exposure = if avg > 0.0 { 0.18 / avg } else { 1.0 };
+    let mut out = image::RgbImage::new(w, h);
+    for (o, c) in out.pixels_mut().zip(px.chunks_exact(3)) {
+        for i in 0..3 {
+            let v = (c[i] * exposure).max(0.0);
+            let v = if v.is_finite() { v / (1.0 + v) } else { 1.0 };
+            o.0[i] = (v.powf(1.0 / 2.2) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+    DynamicImage::ImageRgb8(out)
+}
+
 fn orient(img: &mut DynamicImage, o: Option<i64>) {
     if let Some(o) = o.and_then(|o| u8::try_from(o).ok()).and_then(Orientation::from_exif) {
         img.apply_orientation(o);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radiance_magic_alias() {
+        assert_eq!(radiance_alias_len(b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n"), Some(6));
+        assert_eq!(radiance_alias_len(b"#?RADIANCE\n"), None);
+        assert_eq!(radiance_alias_len(b"\x89PNG"), None);
+    }
+
+    #[test]
+    fn tone_map_keeps_size_and_range() {
+        let mut f = image::Rgb32FImage::new(4, 2);
+        f.put_pixel(0, 0, image::Rgb([100.0, 50.0, 0.0]));
+        f.put_pixel(1, 0, image::Rgb([0.18, 0.18, 0.18]));
+        let out = tone_map(&DynamicImage::ImageRgb32F(f)).to_rgb8();
+        assert_eq!(out.dimensions(), (4, 2));
+        assert!(out.get_pixel(0, 0).0[0] > out.get_pixel(1, 0).0[0]);
     }
 }
 
