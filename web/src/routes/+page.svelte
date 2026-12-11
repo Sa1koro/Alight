@@ -3,7 +3,7 @@
   import { api, type Month, type TimelineAsset } from '$lib/api';
   import { justify } from '$lib/justify';
   import Tile from '$lib/Tile.svelte';
-  import { openViewer } from '$lib/viewer.svelte';
+  import { openViewer } from '$lib/viewer-state.svelte';
 
   const ROW_H = 180;
   let months = $state<Month[]>([]);

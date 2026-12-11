@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api, viewUrl, fileUrl, fmtBytes, fmtDuration, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo } from './api';
-  import { viewer, closeViewer, step } from './viewer.svelte';
+  import { viewer, closeViewer, step } from './viewer-state.svelte';
 
   let detail = $state<AssetDetail | null>(null);
   let error = $state('');

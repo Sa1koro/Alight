@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, fmtBytes, thumbUrl } from '$lib/api';
-  import { openViewer } from '$lib/viewer.svelte';
+  import { openViewer } from '$lib/viewer-state.svelte';
 
   let data = $state<any>(null);
   let offset = $state(0);

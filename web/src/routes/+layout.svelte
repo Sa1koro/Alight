@@ -4,7 +4,7 @@
   import { onMount } from 'svelte';
   import { api, type Status } from '$lib/api';
   import Viewer from '$lib/Viewer.svelte';
-  import { viewer } from '$lib/viewer.svelte';
+  import { viewer } from '$lib/viewer-state.svelte';
 
   let { children } = $props();
   let status = $state<Status | null>(null);

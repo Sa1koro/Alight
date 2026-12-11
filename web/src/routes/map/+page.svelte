@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import 'maplibre-gl/dist/maplibre-gl.css';
   import { api, thumbUrl } from '$lib/api';
-  import { openViewer } from '$lib/viewer.svelte';
+  import { openViewer } from '$lib/viewer-state.svelte';
 
   let el: HTMLDivElement;
   let count = $state(0);
