@@ -33,6 +33,12 @@ const INDEX_TAGS: &[&str] = &[
     "Duration",
     "ContentIdentifier",
     "MotionPhoto",
+    "ISO",
+    "FNumber",
+    "ExposureTime",
+    "FocalLength",
+    "FocalLengthIn35mmFormat",
+    "Software",
     "MicroVideo",
     "FileType",
     "MIMEType",
@@ -91,14 +97,9 @@ impl ExifTool {
         Ok(out)
     }
 
-    /// Read metadata for a batch of files. Returns, per input path,
-    /// (full grouped JSON for display, numeric JSON for indexing).
-    pub fn read(&mut self, files: &[PathBuf]) -> Result<HashMap<PathBuf, (Value, Value)>> {
-        let mut full_args: Vec<String> = [
+    fn base_args() -> Vec<String> {
+        [
             "-json",
-            "-G1",
-            "-a",
-            "-struct",
             "-charset",
             "filename=utf8",
             "-api",
@@ -108,41 +109,34 @@ impl ExifTool {
         ]
         .iter()
         .map(|s| s.to_string())
-        .collect();
-        let mut num_args: Vec<String> = [
-            "-json",
-            "-n",
-            "-charset",
-            "filename=utf8",
-            "-api",
-            "LargeFileSupport=1",
-            "-api",
-            "WindowsLongPath=1",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        num_args.extend(INDEX_TAGS.iter().map(|t| format!("-{t}")));
-        for f in files {
-            let s = f.to_string_lossy().into_owned();
-            full_args.push(s.clone());
-            num_args.push(s);
-        }
-        let full = parse_array(&self.execute(&full_args)?);
-        let num = parse_array(&self.execute(&num_args)?);
+        .collect()
+    }
 
-        let key = |v: &Value| v.get("SourceFile").and_then(Value::as_str).map(norm);
-        let mut num_by: HashMap<String, Value> = num.into_iter().filter_map(|v| Some((key(&v)?, v))).collect();
-        let mut full_by: HashMap<String, Value> = full.into_iter().filter_map(|v| Some((key(&v)?, v))).collect();
-        let mut out = HashMap::new();
-        for f in files {
-            let k = norm(&f.to_string_lossy());
-            if let Some(n) = num_by.remove(&k) {
-                let fu = full_by.remove(&k).unwrap_or(Value::Null);
-                out.insert(f.clone(), (fu, n));
-            }
-        }
-        Ok(out)
+    /// Read the indexed tags (numeric values) for a batch of files in one pass.
+    /// `-fast` stops at the image data instead of scanning to the end of each file,
+    /// which matters a lot on spinning disks.
+    pub fn read_index(&mut self, files: &[PathBuf]) -> Result<HashMap<PathBuf, Value>> {
+        let mut args = Self::base_args();
+        args.extend(["-n", "-fast"].map(String::from));
+        args.extend(INDEX_TAGS.iter().map(|t| format!("-{t}")));
+        args.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
+        let out = parse_array(&self.execute(&args)?);
+        let mut by: HashMap<String, Value> = out
+            .into_iter()
+            .filter_map(|v| Some((v.get("SourceFile").and_then(Value::as_str).map(norm)?, v)))
+            .collect();
+        Ok(files
+            .iter()
+            .filter_map(|f| Some((f.clone(), by.remove(&norm(&f.to_string_lossy()))?)))
+            .collect())
+    }
+
+    /// Read every tag of one file, grouped, for display. Called on demand.
+    pub fn read_full(&mut self, file: &Path) -> Result<Option<Value>> {
+        let mut args = Self::base_args();
+        args.extend(["-G1", "-a", "-struct"].map(String::from));
+        args.push(file.to_string_lossy().into_owned());
+        Ok(parse_array(&self.execute(&args)?).into_iter().next())
     }
 }
 
@@ -185,6 +179,12 @@ pub struct Extracted {
     pub content_identifier: Option<String>,
     pub motion_photo: bool,
     pub file_type: Option<String>,
+    pub iso: Option<i64>,
+    pub f_number: Option<f64>,
+    pub exposure_s: Option<f64>,
+    pub focal_mm: Option<f64>,
+    pub focal_35mm: Option<f64>,
+    pub software: Option<String>,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -249,6 +249,12 @@ impl Extracted {
             motion_photo: f(v, "MotionPhoto").map(|x| x > 0.0).unwrap_or(false)
                 || f(v, "MicroVideo").map(|x| x > 0.0).unwrap_or(false),
             file_type: s(v, "FileType"),
+            iso: f(v, "ISO").filter(|x| *x > 0.0).map(|x| x as i64),
+            f_number: f(v, "FNumber").filter(|x| *x > 0.0),
+            exposure_s: f(v, "ExposureTime").filter(|x| *x > 0.0),
+            focal_mm: f(v, "FocalLength").filter(|x| *x > 0.0),
+            focal_35mm: f(v, "FocalLengthIn35mmFormat").filter(|x| *x > 0.0),
+            software: s(v, "Software"),
         }
     }
 }

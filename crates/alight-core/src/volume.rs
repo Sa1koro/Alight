@@ -29,6 +29,24 @@ pub fn file_id(path: &Path, meta: &std::fs::Metadata) -> Option<String> {
     imp::file_id(path, meta)
 }
 
+/// True for OneDrive-style cloud placeholders (and other offline files) whose data is not on this disk.
+/// Reading their content would start a download, so the indexer must not open them for reading.
+#[cfg(windows)]
+pub fn is_cloud_placeholder(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x40000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
+    meta.file_attributes()
+        & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+        != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_cloud_placeholder(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -38,7 +56,7 @@ mod imp {
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
         GetVolumePathNameW, GetVolumePathNamesForVolumeNameW, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        FILE_FLAG_OPEN_NO_RECALL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -121,7 +139,8 @@ mod imp {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                // OPEN_NO_RECALL: never make OneDrive download a placeholder just to read its ID.
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
                 std::ptr::null_mut(),
             );
             if h == INVALID_HANDLE_VALUE {

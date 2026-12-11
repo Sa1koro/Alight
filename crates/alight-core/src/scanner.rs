@@ -79,62 +79,62 @@ pub fn scan_root(conn: &mut Connection, root: &RootRef, progress: &Progress) -> 
         };
         let size = meta.len() as i64;
         let mtime = meta.modified().map(fmt_time).unwrap_or_default();
+        let cloud = volume::is_cloud_placeholder(&meta) as i64;
         stats.seen += 1;
         progress.inc(1);
 
-        let existing: Option<(i64, i64, String, String)> = tx
-            .query_row(
-                "SELECT id, size, mtime, state FROM file WHERE volume_id = ?1 AND rel_path = ?2",
-                params![root.volume_id, rel],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
+        let existing: Option<(i64, i64, String, String, i64)> = tx
+            .prepare_cached("SELECT id, size, mtime, state, cloud FROM file WHERE volume_id = ?1 AND rel_path = ?2")?
+            .query_row(params![root.volume_id, rel], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
             .optional()?;
         let dir_rel = paths::parent_rel(&rel).to_string();
         match existing {
-            Some((id, s, m, state)) if s == size && m == mtime && state == "present" => {
-                tx.execute(
-                    "UPDATE file SET seen_scan = 1, root_id = ?2 WHERE id = ?1",
-                    params![id, root.root_id],
-                )?;
+            Some((id, s, m, state, c)) if s == size && m == mtime && state == "present" && c == cloud => {
+                tx.prepare_cached("UPDATE file SET seen_scan = 1, root_id = ?2 WHERE id = ?1")?
+                    .execute(params![id, root.root_id])?;
             }
             Some((id, ..)) => {
+                // Changed, reappeared, or hydrated / dehydrated by OneDrive.
                 let fid = volume::file_id(entry.path(), &meta);
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE file SET size = ?2, mtime = ?3, file_id = ?4, quick_hash = NULL, content_hash = NULL,
-                     state = 'present', meta_status = 'pending', seen_scan = 1, root_id = ?5 WHERE id = ?1",
-                    params![id, size, mtime, fid, root.root_id],
-                )?;
+                     state = 'present', meta_status = 'pending', seen_scan = 1, root_id = ?5, cloud = ?6 WHERE id = ?1",
+                )?
+                .execute(params![id, size, mtime, fid, root.root_id, cloud])?;
                 stats.new_or_changed += 1;
                 stats.dirty_dirs.insert((root.volume_id, dir_rel));
             }
             None => {
                 let fid = volume::file_id(entry.path(), &meta);
                 let ctime = meta.created().ok().map(fmt_time);
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO file (volume_id, root_id, rel_path, dir_rel, name, stem_lower, ext, media_class,
-                       size, mtime, ctime, file_id, seen_scan)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
-                    params![
-                        root.volume_id,
-                        root.root_id,
-                        rel,
-                        dir_rel,
-                        name,
-                        stem,
-                        ext,
-                        class.as_str(),
-                        size,
-                        mtime,
-                        ctime,
-                        fid
-                    ],
-                )?;
+                       size, mtime, ctime, file_id, cloud, seen_scan)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1)",
+                )?
+                .execute(params![
+                    root.volume_id,
+                    root.root_id,
+                    rel,
+                    dir_rel,
+                    name,
+                    stem,
+                    ext,
+                    class.as_str(),
+                    size,
+                    mtime,
+                    ctime,
+                    fid,
+                    cloud
+                ])?;
                 stats.new_or_changed += 1;
                 stats.dirty_dirs.insert((root.volume_id, dir_rel));
             }
         }
         in_tx += 1;
-        if in_tx >= 2000 {
+        if in_tx >= 20000 {
             tx.commit()?;
             tx = conn.transaction()?;
             in_tx = 0;

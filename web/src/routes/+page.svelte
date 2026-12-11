@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import { api, ops, type Month, type OpView, type Root, type TimelineAsset } from '$lib/api';
   import OpDialog from '$lib/OpDialog.svelte';
+  import FilterBar from '$lib/FilterBar.svelte';
+  import { filter, filterQuery, activeCount } from '$lib/filter.svelte';
   import { justify } from '$lib/justify';
   import Tile from '$lib/Tile.svelte';
   import { openViewer } from '$lib/viewer-state.svelte';
@@ -13,21 +14,36 @@
   let error = $state('');
   let ready = $state(false);
 
-  onMount(async () => {
-    try {
-      months = await api.months();
-    } catch (e) {
-      error = String(e);
-    }
-    ready = true;
+  // Reload whenever the shared filter changes. The timeline itself never shows a folder scope.
+  const query = $derived(filterQuery({ ...filter.f, dir: undefined }));
+  let gen = 0;
+  $effect(() => {
+    const q = query;
+    const my = ++gen;
+    loading.clear();
+    api
+      .months(q)
+      .then((m) => {
+        if (my !== gen) return;
+        loaded = {};
+        months = m;
+        error = '';
+        ready = true;
+      })
+      .catch((e) => {
+        error = String(e);
+        ready = true;
+      });
   });
 
   const loading = new Set<string>();
   async function load(ym: string) {
     if (loaded[ym] || loading.has(ym)) return;
+    const my = gen;
     loading.add(ym);
     try {
-      loaded[ym] = await api.month(ym);
+      const items = await api.month(ym, query);
+      if (my === gen) loaded[ym] = items;
     } finally {
       loading.delete(ym);
     }
@@ -102,7 +118,7 @@
     planning = false;
   }
   async function reloadLoaded() {
-    months = await api.months();
+    months = await api.months(query);
     const keys = Object.keys(loaded);
     loaded = {};
     for (const k of keys) load(k);
@@ -134,14 +150,18 @@
         <button class="primary" onclick={openMove}>移动到文件夹…</button>
       </div>
     {/if}
+    {#if !selecting}<div class="filters"><FilterBar /></div>{/if}
     {#if error}
       <p class="muted">无法连接后台服务：{error}</p>
+    {:else if ready && months.length === 0 && activeCount() > 0}
+      <div class="empty"><p class="muted">没有符合筛选条件的照片或视频。</p></div>
     {:else if ready && months.length === 0}
       <div class="empty">
         <h2>还没有素材</h2>
         <p class="muted">到 <a href="/settings">素材文件夹</a> 添加硬盘上的文件夹并开始扫描。文件会留在原地，不会被复制或移动。</p>
       </div>
     {/if}
+    {#key months}
     {#each months as m (m.month)}
       <section id={'m-' + m.month} use:observe={m.month} style:min-height={loaded[m.month] ? null : estimate(m.count) + 'px'}>
         <h2>{monthTitle(m.month)} <span class="muted">{m.count}</span></h2>
@@ -165,6 +185,7 @@
         {/if}
       </section>
     {/each}
+    {/key}
   </div>
   {#if years.length > 1}
     <div class="scrubber">
@@ -208,6 +229,8 @@
 {/if}
 
 <style>
+  .filters { position: sticky; top: 0; z-index: 3; background: var(--bg); margin: 0 -16px; padding: 0 16px;
+    border-bottom: 1px solid var(--line); }
   .selbar { position: sticky; top: 0; z-index: 2; display: flex; gap: 12px; align-items: center; padding: 8px 12px;
     margin: 0 -16px; background: var(--panel); border-bottom: 1px solid var(--line); }
   .selbar .grow { flex: 1; }

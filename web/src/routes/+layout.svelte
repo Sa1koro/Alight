@@ -12,6 +12,7 @@
   const nav = [
     { href: '/', label: '时间轴' },
     { href: '/map', label: '地图' },
+    { href: '/folders', label: '文件夹' },
     { href: '/duplicates', label: '重复文件' },
     { href: '/operations', label: '操作记录' },
     { href: '/settings', label: '素材文件夹' }

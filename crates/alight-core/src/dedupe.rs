@@ -79,8 +79,8 @@ pub fn run(conn: &mut Connection, mounts: &HashMap<i64, PathBuf>, progress: &Pro
         mounts,
         progress,
         "SELECT id, volume_id, rel_path, size FROM file
-         WHERE state = 'present' AND quick_hash IS NULL AND size > 0 AND media_class != 'sidecar'
-           AND size IN (SELECT size FROM file WHERE state = 'present' AND size > 0 AND media_class != 'sidecar'
+         WHERE state = 'present' AND cloud = 0 AND quick_hash IS NULL AND size > 0 AND media_class != 'sidecar'
+           AND size IN (SELECT size FROM file WHERE state = 'present' AND cloud = 0 AND size > 0 AND media_class != 'sidecar'
                         GROUP BY size HAVING COUNT(*) > 1)",
         "quick_hash",
         hashing::quick_hash,
@@ -90,8 +90,8 @@ pub fn run(conn: &mut Connection, mounts: &HashMap<i64, PathBuf>, progress: &Pro
         mounts,
         progress,
         "SELECT id, volume_id, rel_path, size FROM file
-         WHERE state = 'present' AND content_hash IS NULL AND quick_hash IS NOT NULL
-           AND quick_hash IN (SELECT quick_hash FROM file WHERE state = 'present' AND quick_hash IS NOT NULL
+         WHERE state = 'present' AND cloud = 0 AND content_hash IS NULL AND quick_hash IS NOT NULL
+           AND quick_hash IN (SELECT quick_hash FROM file WHERE state = 'present' AND cloud = 0 AND quick_hash IS NOT NULL
                               GROUP BY quick_hash HAVING COUNT(*) > 1)",
         "content_hash",
         |p, _| hashing::content_hash(p),
@@ -102,7 +102,7 @@ pub fn run(conn: &mut Connection, mounts: &HashMap<i64, PathBuf>, progress: &Pro
     tx.execute("DELETE FROM dup_group WHERE kind = 'exact'", [])?;
     let groups: Vec<(String, i64)> = {
         let mut st = tx.prepare(
-            "SELECT content_hash, MAX(size) FROM file WHERE state = 'present' AND content_hash IS NOT NULL
+            "SELECT content_hash, MAX(size) FROM file WHERE state = 'present' AND cloud = 0 AND content_hash IS NOT NULL
              GROUP BY content_hash HAVING COUNT(*) > 1",
         )?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;

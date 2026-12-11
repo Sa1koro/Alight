@@ -37,6 +37,9 @@ export type Progress = {
   last_error: string | null;
   log: string[];
 };
+export type Facet = { value: string; label: string; count: number };
+export type Folder = { vol: number; dir: string; name: string; count: number; cover: number | null; online?: boolean };
+
 export type Status = {
   progress: Progress;
   counts: Record<string, number>;
@@ -60,8 +63,17 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   status: () => req<Status>('/api/status'),
-  months: () => req<Month[]>('/api/timeline/months'),
-  month: (ym: string) => req<TimelineAsset[]>(`/api/timeline/month/${ym}`),
+  months: (q = '') => req<Month[]>(`/api/timeline/months?${q}`),
+  month: (ym: string, q = '') => req<TimelineAsset[]>(`/api/timeline/month/${ym}?${q}`),
+  facets: (q = '') => req<Record<string, Facet[]>>(`/api/facets?${q}`),
+  folders: (q = '') => req<{ children: Folder[]; here: number }>(`/api/folders?${q}`),
+  list: (q = '') => req<{ total: number; items: (TimelineAsset & { name: string | null })[] }>(`/api/assets?${q}`),
+  brief: (ids: number[]) =>
+    req<TimelineAsset[]>('/api/assets/brief', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids })
+    }),
   asset: (id: number) => req<AssetDetail>(`/api/assets/${id}`),
   roots: () => req<Root[]>('/api/roots'),
   addRoot: (path: string) =>
@@ -74,7 +86,7 @@ export const api = {
   scan: () => req<{ started: boolean }>('/api/scan', { method: 'POST' }),
   cancel: () => req('/api/scan/cancel', { method: 'POST' }),
   duplicates: (offset = 0) => req<any>(`/api/duplicates?offset=${offset}&limit=100`),
-  mapPoints: () => req<[number, number, number][]>('/api/map/points')
+  mapPoints: (q = '') => req<[number, number, number][]>(`/api/map/points?${q}`)
 };
 
 export const thumbUrl = (id: number) => `/api/assets/${id}/thumb`;

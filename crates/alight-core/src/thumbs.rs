@@ -52,10 +52,41 @@ pub fn render(src: &Source, edge: u32, out: &Path) -> Result<(u32, u32)> {
     Ok((rgb.width(), rgb.height()))
 }
 
+/// Decode a JPEG at the smallest DCT scale that is still at least `edge` on its long side.
+pub fn decode_jpeg_scaled(path: &Path, edge: u32) -> Result<DynamicImage> {
+    use jpeg_decoder::{Decoder, PixelFormat};
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut dec = Decoder::new(file);
+    dec.read_info()?;
+    let info = dec.info().context("no JPEG header")?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    // Ask for a box that keeps the long side >= edge, preserving the aspect ratio.
+    let long = w.max(h).max(1);
+    let k = (edge as f64 / long as f64).min(1.0);
+    let req = |x: u32| ((x as f64 * k).ceil() as u16).max(1);
+    let (sw, sh) = dec.scale(req(w), req(h))?;
+    let pixels = dec.decode()?;
+    let (sw, sh) = (sw as u32, sh as u32);
+    let img = match dec.info().map(|i| i.pixel_format) {
+        Some(PixelFormat::RGB24) => image::RgbImage::from_raw(sw, sh, pixels).map(DynamicImage::ImageRgb8),
+        Some(PixelFormat::L8) => image::GrayImage::from_raw(sw, sh, pixels).map(DynamicImage::ImageLuma8),
+        _ => None,
+    };
+    img.context("unsupported JPEG pixel format")
+}
+
 fn decode(src: &Source, edge: u32) -> Result<DynamicImage> {
     match src.class {
         MediaClass::Image | MediaClass::InstaPhoto => {
-            let mut img = ImageReader::open(src.path)?.with_guessed_format()?.decode()?;
+            let reader = ImageReader::open(src.path)?.with_guessed_format()?;
+            // JPEG: decode straight at 1/2, 1/4 or 1/8 size (DCT scaling), ~10x faster for camera photos.
+            if reader.format() == Some(image::ImageFormat::Jpeg) {
+                if let Ok(mut img) = decode_jpeg_scaled(src.path, edge) {
+                    orient(&mut img, src.orientation);
+                    return Ok(img);
+                }
+            }
+            let mut img = reader.decode()?;
             orient(&mut img, src.orientation);
             Ok(img)
         }

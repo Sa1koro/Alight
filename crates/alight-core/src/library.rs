@@ -27,6 +27,8 @@ pub struct Library {
     pub progress: Arc<Progress>,
     /// Serialises disk-changing operations.
     pub(crate) ops_lock: Mutex<()>,
+    /// ExifTool kept open for on-demand reads (viewer info panel).
+    exif: Mutex<Option<ExifTool>>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -48,6 +50,7 @@ impl Library {
             cache_dir: dir.join("cache"),
             progress: Arc::new(Progress::default()),
             ops_lock: Mutex::new(()),
+            exif: Mutex::new(None),
         };
         std::fs::create_dir_all(&lib.cache_dir)?;
         db::open(&lib.db_path)?;
@@ -199,6 +202,12 @@ impl Library {
             rows.collect::<Result<_, _>>()?
         };
 
+        let mut t = std::time::Instant::now();
+        let mut lap = |name: &str| {
+            p.note(format!("{name}用时 {:.1} 秒", t.elapsed().as_secs_f64()));
+            t = std::time::Instant::now();
+        };
+
         // 1. Discover.
         p.set_stage("扫描文件夹", 0);
         let mut dirty: BTreeSet<(i64, String)> = BTreeSet::new();
@@ -236,8 +245,11 @@ impl Library {
             return Ok(());
         }
 
+        lap("扫描");
+
         // 2. Metadata.
-        self.extract_metadata(&mut conn, &mounts)?;
+        dirty.extend(self.extract_metadata(&mut conn, &mounts)?);
+        lap("读取元数据");
         if p.cancelled() {
             return Ok(());
         }
@@ -255,36 +267,61 @@ impl Library {
             "DELETE FROM asset WHERE id NOT IN (SELECT asset_id FROM file WHERE asset_id IS NOT NULL)",
             [],
         )?;
+        lap("整理");
 
         // 4. Thumbnails.
         self.make_thumbnails(&mut conn, &mounts)?;
+        lap("缩略图");
         if p.cancelled() {
             return Ok(());
         }
 
         // 5. Exact duplicates.
         let n = dedupe::run(&mut conn, &mounts, p)?;
+        lap("查重");
         p.note(format!("完全相同的重复文件: {n} 组"));
         Ok(())
     }
 
-    fn extract_metadata(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>) -> Result<()> {
+    /// Read the indexed tags of every pending file. Returns the folders whose files got new metadata,
+    /// which then need regrouping.
+    fn extract_metadata(
+        &self,
+        conn: &mut Connection,
+        mounts: &HashMap<i64, PathBuf>,
+    ) -> Result<BTreeSet<(i64, String)>> {
         let p = &self.progress;
+        // Cloud placeholders are never opened for reading: that would download them.
+        conn.execute(
+            "UPDATE file SET meta_status = 'cloud' WHERE meta_status = 'pending' AND cloud = 1",
+            [],
+        )?;
+        let mut touched = BTreeSet::new();
         let pending: Vec<(i64, PathBuf)> = {
             let mut st = conn.prepare(
-                "SELECT id, volume_id, rel_path FROM file
-                 WHERE state = 'present' AND meta_status = 'pending' AND media_class NOT IN ('sidecar')",
+                "SELECT id, volume_id, rel_path, dir_rel FROM file
+                 WHERE state = 'present' AND meta_status = 'pending' AND media_class NOT IN ('sidecar')
+                 ORDER BY volume_id, dir_rel",
             )?;
             let rows = st.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
             })?;
             rows.filter_map(|r| r.ok())
-                .filter_map(|(id, vid, rel)| mounts.get(&vid).map(|m| (id, paths::join(m, &rel))))
+                .filter_map(|(id, vid, rel, dir)| {
+                    let m = mounts.get(&vid)?;
+                    touched.insert((vid, dir));
+                    Some((id, paths::join(m, &rel)))
+                })
                 .collect()
         };
         p.set_stage("读取 EXIF 元数据", pending.len() as u64);
         if pending.is_empty() {
-            return Ok(());
+            return Ok(touched);
         }
         if ExifTool::spawn().is_err() {
             p.error("没有找到 ExifTool，拍摄时间只能根据文件名和修改时间推断".into());
@@ -292,18 +329,18 @@ impl Library {
                 "UPDATE file SET meta_status = 'failed' WHERE meta_status = 'pending'",
                 [],
             )?;
-            return Ok(());
+            return Ok(touched);
         }
 
         type Batch = Vec<(i64, PathBuf)>;
         let batches: Arc<Mutex<std::vec::IntoIter<Batch>>> = Arc::new(Mutex::new(
             pending.chunks(64).map(|c| c.to_vec()).collect::<Vec<_>>().into_iter(),
         ));
-        let (tx, rx) = mpsc::channel::<(Batch, Result<HashMap<PathBuf, (Value, Value)>>)>();
+        let (tx, rx) = mpsc::channel::<(Batch, Result<HashMap<PathBuf, Value>>)>();
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
-            .clamp(1, 4);
+            .clamp(1, 8);
         let mut handles = Vec::new();
         for _ in 0..workers {
             let batches = batches.clone();
@@ -321,7 +358,7 @@ impl Library {
                     let next = batches.lock().unwrap().next();
                     let Some(batch) = next else { break };
                     let paths: Vec<PathBuf> = batch.iter().map(|(_, p)| p.clone()).collect();
-                    let res = et.read(&paths);
+                    let res = et.read_index(&paths);
                     if res.is_err() {
                         // Restart a crashed ExifTool and carry on.
                         if let Ok(e) = ExifTool::spawn() {
@@ -340,14 +377,17 @@ impl Library {
             match res {
                 Ok(map) => {
                     for (id, path) in &batch {
-                        if let Some((full, num)) = map.get(path) {
-                            t.execute(
-                                "INSERT OR REPLACE INTO metadata_raw (file_id, source, json, num_json) VALUES (?1, 'exiftool', ?2, ?3)",
-                                params![id, full.to_string(), num.to_string()],
-                            )?;
-                            t.execute("UPDATE file SET meta_status = 'ok' WHERE id = ?1", [id])?;
+                        if let Some(num) = map.get(path) {
+                            t.prepare_cached(
+                                "INSERT OR REPLACE INTO metadata_raw (file_id, source, json, num_json)
+                                 VALUES (?1, 'exiftool', NULL, ?2)",
+                            )?
+                            .execute(params![id, num.to_string()])?;
+                            t.prepare_cached("UPDATE file SET meta_status = 'ok' WHERE id = ?1")?
+                                .execute([id])?;
                         } else {
-                            t.execute("UPDATE file SET meta_status = 'failed' WHERE id = ?1", [id])?;
+                            t.prepare_cached("UPDATE file SET meta_status = 'failed' WHERE id = ?1")?
+                                .execute([id])?;
                         }
                     }
                 }
@@ -364,7 +404,50 @@ impl Library {
         for h in handles {
             let _ = h.join();
         }
-        Ok(())
+        Ok(touched)
+    }
+
+    /// Full grouped metadata of one file for display: cached in the DB once read.
+    /// Never reads cloud placeholders or offline files.
+    pub fn full_metadata(&self, conn: &Connection, file_id: i64) -> Result<Option<Value>> {
+        let row: Option<(Option<String>, i64)> = conn
+            .query_row(
+                "SELECT m.json, f.cloud FROM file f LEFT JOIN metadata_raw m ON m.file_id = f.id WHERE f.id = ?1",
+                [file_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((json, cloud)) = row else { return Ok(None) };
+        if let Some(j) = json {
+            return Ok(serde_json::from_str(&j).ok());
+        }
+        if cloud != 0 {
+            return Ok(None);
+        }
+        let Some(path) = self.file_path(conn, file_id)? else {
+            return Ok(None);
+        };
+        let value = {
+            let mut guard = self.exif.lock().unwrap();
+            if guard.is_none() {
+                *guard = ExifTool::spawn().ok();
+            }
+            let Some(et) = guard.as_mut() else { return Ok(None) };
+            match et.read_full(&path) {
+                Ok(v) => v,
+                Err(e) => {
+                    *guard = None; // restart next time
+                    return Err(e);
+                }
+            }
+        };
+        if let Some(v) = &value {
+            conn.execute(
+                "UPDATE metadata_raw SET json = ?2 WHERE file_id = ?1",
+                params![file_id, v.to_string()],
+            )?;
+        }
+        Ok(value)
     }
 
     pub(crate) fn regroup_dir(&self, conn: &mut Connection, mount: Option<&Path>, vid: i64, dir: &str) -> Result<()> {
@@ -501,8 +584,9 @@ impl Library {
                 "UPDATE asset SET kind = ?2, taken_at_utc = ?3, taken_at_local = ?4, tz_offset_min = ?5, date_source = ?6,
                    date_confidence = ?7, width = ?8, height = ?9, orientation = ?10, duration_ms = ?11, latitude = ?12,
                    longitude = ?13, altitude = ?14, make = ?15, model = ?16, lens = ?17, primary_file_id = ?18,
-                   thumb_status = CASE WHEN thumb_key IS ?19 THEN thumb_status ELSE 'pending' END,
-                   thumb_key = ?19, updated_at = ?20
+                   thumb_status = CASE WHEN thumb_key IS ?19 AND thumb_status != 'cloud' THEN thumb_status ELSE 'pending' END,
+                   thumb_key = ?19, updated_at = ?20, iso = ?21, f_number = ?22, exposure_s = ?23, focal_mm = ?24,
+                   focal_35mm = ?25, ext = ?26, dir_rel = ?27, volume_id = ?28
                  WHERE id = ?1",
                 params![
                     asset_id,
@@ -524,7 +608,15 @@ impl Library {
                     first(&|e| e.lens.clone()),
                     prim.row.id,
                     thumb_key,
-                    ts
+                    ts,
+                    prim.ex.iso,
+                    prim.ex.f_number,
+                    prim.ex.exposure_s,
+                    prim.ex.focal_mm,
+                    prim.ex.focal_35mm,
+                    prim.row.ext,
+                    dir,
+                    vid
                 ],
             )?;
             for (fid, role) in &g.members {
@@ -551,6 +643,11 @@ impl Library {
             proxy: Option<PathBuf>,
             orientation: Option<i64>,
         }
+        conn.execute(
+            "UPDATE asset SET thumb_status = 'cloud' WHERE thumb_status = 'pending'
+               AND primary_file_id IN (SELECT id FROM file WHERE cloud = 1)",
+            [],
+        )?;
         let jobs: Vec<Job> = {
             let mut st = conn.prepare(
                 "SELECT a.id, f.volume_id, f.rel_path, f.media_class, a.orientation,

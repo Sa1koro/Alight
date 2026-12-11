@@ -93,6 +93,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/files/{id}/content", get(file_content))
         .route("/api/duplicates", get(duplicates))
         .route("/api/map/points", get(map_points))
+        .route("/api/facets", get(facets))
+        .route("/api/folders", get(folders))
+        .route("/api/assets", get(list_assets))
+        .route("/api/assets/brief", post(assets_brief))
         .route("/api/ops", get(list_ops))
         .route("/api/ops/quarantine-duplicates", post(plan_quarantine))
         .route("/api/ops/move", post(plan_move))
@@ -204,16 +208,42 @@ async fn cancel_scan(State(lib): State<AppState>) -> Json<Value> {
 
 // ---------- timeline ----------
 
-const VISIBLE: &str = "a.hidden = 0 AND EXISTS (SELECT 1 FROM file f WHERE f.asset_id = a.id AND f.state = 'present')";
+use alight_core::query::{self, Filter, VISIBLE};
 
-async fn months(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+const TIMELINE_COLS: &str = "a.id, a.kind, a.taken_at_local, a.date_source, a.width, a.height, a.orientation,
+    a.duration_ms, a.thumb_status, a.favorite, v.online";
+const TIMELINE_FROM: &str =
+    "asset a LEFT JOIN file pf ON pf.id = a.primary_file_id LEFT JOIN volume v ON v.id = pf.volume_id";
+
+fn timeline_row(r: &rusqlite::Row) -> rusqlite::Result<TimelineAsset> {
+    let (mut w, mut h): (Option<i64>, Option<i64>) = (r.get(4)?, r.get(5)?);
+    let o: Option<i64> = r.get(6)?;
+    if matches!(o, Some(5..=8)) {
+        std::mem::swap(&mut w, &mut h);
+    }
+    Ok(TimelineAsset {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        taken: r.get(2)?,
+        date_source: r.get(3)?,
+        w,
+        h,
+        duration_ms: r.get(7)?,
+        thumb: r.get::<_, String>(8)? == "ok",
+        favorite: r.get::<_, i64>(9)? != 0,
+        online: r.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
+    })
+}
+
+async fn months(State(lib): State<AppState>, Query(f): Query<Filter>) -> ApiResult<Json<Value>> {
     let rows = blocking(move || {
         let c = lib.conn()?;
+        let (w, p) = f.sql();
         let mut st = c.prepare(&format!(
-            "SELECT substr(a.taken_at_local, 1, 7) AS m, COUNT(*) FROM asset a WHERE {VISIBLE}
+            "SELECT substr(a.taken_at_local, 1, 7) AS m, COUNT(*) FROM asset a WHERE {w}
              GROUP BY m ORDER BY m DESC"
         ))?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map(rusqlite::params_from_iter(p), |r| {
             Ok(json!({ "month": r.get::<_, Option<String>>(0)?.unwrap_or_else(|| "unknown".into()), "count": r.get::<_, i64>(1)? }))
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -236,39 +266,181 @@ struct TimelineAsset {
     online: bool,
 }
 
-async fn month_assets(State(lib): State<AppState>, Path(ym): Path<String>) -> ApiResult<Json<Value>> {
+async fn month_assets(
+    State(lib): State<AppState>,
+    Path(ym): Path<String>,
+    Query(f): Query<Filter>,
+) -> ApiResult<Json<Value>> {
     let rows = blocking(move || {
         let c = lib.conn()?;
+        let (w, mut p) = f.sql();
+        let month_cond = if ym == "unknown" {
+            "a.taken_at_local IS NULL"
+        } else {
+            p.push(rusqlite::types::Value::Text(ym));
+            "substr(a.taken_at_local, 1, 7) = ?"
+        };
         let mut st = c.prepare(&format!(
-            "SELECT a.id, a.kind, a.taken_at_local, a.date_source, a.width, a.height, a.orientation, a.duration_ms,
-                    a.thumb_status, a.favorite, v.online
-             FROM asset a LEFT JOIN file pf ON pf.id = a.primary_file_id LEFT JOIN volume v ON v.id = pf.volume_id
-             WHERE {VISIBLE} AND substr(a.taken_at_local, 1, 7) = ?1
+            "SELECT {TIMELINE_COLS} FROM {TIMELINE_FROM}
+             WHERE {w} AND {month_cond}
              ORDER BY a.taken_at_local DESC, a.id DESC"
         ))?;
-        let rows = st.query_map([ym], |r| {
-            let (mut w, mut h): (Option<i64>, Option<i64>) = (r.get(4)?, r.get(5)?);
-            let o: Option<i64> = r.get(6)?;
-            if matches!(o, Some(5..=8)) {
-                std::mem::swap(&mut w, &mut h);
-            }
-            Ok(TimelineAsset {
-                id: r.get(0)?,
-                kind: r.get(1)?,
-                taken: r.get(2)?,
-                date_source: r.get(3)?,
-                w,
-                h,
-                duration_ms: r.get(7)?,
-                thumb: r.get::<_, String>(8)? == "ok",
-                favorite: r.get::<_, i64>(9)? != 0,
-                online: r.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
-            })
-        })?;
+        let rows = st.query_map(rusqlite::params_from_iter(p), timeline_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     })
     .await?;
     Ok(Json(json!(rows)))
+}
+
+#[derive(Deserialize)]
+struct ListParams {
+    #[serde(flatten)]
+    filter: Filter,
+    order: Option<String>,
+    offset: Option<String>,
+    limit: Option<String>,
+}
+
+fn num(s: &Option<String>) -> Option<i64> {
+    s.as_deref().and_then(|v| v.parse().ok())
+}
+
+/// Flat, paged list of assets (folder view): `order` = name | taken (newest first).
+async fn list_assets(State(lib): State<AppState>, Query(q): Query<ListParams>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        let c = lib.conn()?;
+        let (w, p) = q.filter.sql();
+        let total: i64 = c.query_row(
+            &format!("SELECT COUNT(*) FROM asset a WHERE {w}"),
+            rusqlite::params_from_iter(p.clone()),
+            |r| r.get(0),
+        )?;
+        let order = match q.order.as_deref() {
+            Some("name") => "a.dir_rel, pf.name COLLATE NOCASE, a.id",
+            _ => "a.taken_at_local DESC, a.id DESC",
+        };
+        let mut st = c.prepare(&format!(
+            "SELECT {TIMELINE_COLS}, pf.name FROM {TIMELINE_FROM} WHERE {w} ORDER BY {order} LIMIT {} OFFSET {}",
+            num(&q.limit).unwrap_or(500).clamp(1, 5000),
+            num(&q.offset).unwrap_or(0).max(0)
+        ))?;
+        let rows = st
+            .query_map(rusqlite::params_from_iter(p), |r| {
+                let mut v = serde_json::to_value(timeline_row(r)?).unwrap_or_default();
+                v["name"] = json!(r.get::<_, Option<String>>(11)?);
+                Ok(v)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({ "total": total, "items": rows }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct Ids {
+    ids: Vec<i64>,
+}
+
+/// Timeline rows for a set of assets (map side panel), newest first.
+async fn assets_brief(State(lib): State<AppState>, Json(body): Json<Ids>) -> ApiResult<Json<Value>> {
+    let rows = blocking(move || {
+        let c = lib.conn()?;
+        let mut out = Vec::new();
+        for chunk in body.ids.chunks(900) {
+            let mut st = c.prepare(&format!(
+                "SELECT {TIMELINE_COLS} FROM {TIMELINE_FROM} WHERE {VISIBLE} AND a.id IN ({})",
+                vec!["?"; chunk.len()].join(",")
+            ))?;
+            let rows = st.query_map(rusqlite::params_from_iter(chunk.iter()), timeline_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        out.sort_by(|a, b| b.taken.cmp(&a.taken).then(b.id.cmp(&a.id)));
+        Ok(out)
+    })
+    .await?;
+    Ok(Json(json!(rows)))
+}
+
+async fn facets(State(lib): State<AppState>, Query(f): Query<Filter>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        let c = lib.conn()?;
+        Ok(json!(query::facets(&c, &f)?))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct FolderParams {
+    #[serde(flatten)]
+    filter: Filter,
+    vol: Option<String>,
+    dir: Option<String>,
+}
+
+/// Immediate subfolders of a folder with recursive asset counts and a cover asset.
+/// Without `vol`, lists the library roots.
+async fn folders(State(lib): State<AppState>, Query(q): Query<FolderParams>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        let c = lib.conn()?;
+        let Some(vol) = num(&q.vol) else {
+            let mut out = Vec::new();
+            for r in lib.roots()? {
+                let (vid, rel): (i64, String) =
+                    c.query_row("SELECT volume_id, rel_path FROM library_root WHERE id = ?1", [r.id], |x| {
+                        Ok((x.get(0)?, x.get(1)?))
+                    })?;
+                let mut f = q.filter.clone();
+                f.dir = Some(format!("{vid}:{rel}"));
+                let (w, p) = f.sql();
+                let (count, cover): (i64, Option<i64>) = c.query_row(
+                    &format!("SELECT COUNT(*), MAX(a.id) FROM asset a WHERE {w}"),
+                    rusqlite::params_from_iter(p),
+                    |x| Ok((x.get(0)?, x.get(1)?)),
+                )?;
+                out.push(json!({ "vol": vid, "dir": rel, "name": r.path, "count": count, "cover": cover, "online": r.online }));
+            }
+            return Ok(json!({ "children": out, "here": 0 }));
+        };
+        let dir = q.dir.unwrap_or_default().trim_matches('/').to_string();
+        let mut f = q.filter.clone();
+        f.dir = Some(format!("{vol}:{dir}"));
+        f.sub = None;
+        let (w, p) = f.sql();
+        let mut st = c.prepare(&format!(
+            "SELECT a.dir_rel, COUNT(*), MAX(a.id) FROM asset a WHERE {w} GROUP BY a.dir_rel"
+        ))?;
+        let rows = st.query_map(rusqlite::params_from_iter(p), |r| {
+            Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        let mut here = 0;
+        let mut kids: std::collections::BTreeMap<String, (i64, i64)> = Default::default();
+        for row in rows {
+            let (d, n, cover) = row?;
+            let rest = if dir.is_empty() { d.as_str() } else { d.strip_prefix(&dir).unwrap_or("").trim_start_matches('/') };
+            if rest.is_empty() {
+                here += n;
+                continue;
+            }
+            let child = rest.split('/').next().unwrap_or(rest).to_string();
+            let e = kids.entry(child).or_insert((0, cover));
+            e.0 += n;
+            e.1 = e.1.max(cover);
+        }
+        let children: Vec<Value> = kids
+            .into_iter()
+            .map(|(name, (count, cover))| {
+                let d = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
+                json!({ "vol": vol, "dir": d, "name": name, "count": count, "cover": cover })
+            })
+            .collect();
+        Ok(json!({ "children": children, "here": here }))
+    })
+    .await?;
+    Ok(Json(v))
 }
 
 // ---------- assets and files ----------
@@ -279,7 +451,7 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
         let asset: Value = c.query_row(
             "SELECT id, kind, taken_at_utc, taken_at_local, tz_offset_min, date_source, date_confidence, width, height,
                     orientation, duration_ms, latitude, longitude, altitude, make, model, lens, rating, favorite,
-                    primary_file_id, thumb_status
+                    primary_file_id, thumb_status, iso, f_number, exposure_s, focal_mm, focal_35mm
              FROM asset WHERE id = ?1",
             [id],
             |r| {
@@ -295,13 +467,16 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
                     "lens": r.get::<_, Option<String>>(16)?, "rating": r.get::<_, i64>(17)?,
                     "favorite": r.get::<_, i64>(18)? != 0, "primary_file_id": r.get::<_, Option<i64>>(19)?,
                     "thumb_status": r.get::<_, String>(20)?,
+                    "iso": r.get::<_, Option<i64>>(21)?, "f_number": r.get::<_, Option<f64>>(22)?,
+                    "exposure_s": r.get::<_, Option<f64>>(23)?, "focal_mm": r.get::<_, Option<f64>>(24)?,
+                    "focal_35mm": r.get::<_, Option<f64>>(25)?,
                 }))
             },
         )?;
         let mut st = c.prepare(
             "SELECT f.id, f.rel_path, f.name, f.ext, f.media_class, f.role, f.size, f.mtime, f.state, v.last_mount,
-                    v.label, v.online, m.json
-             FROM file f JOIN volume v ON v.id = f.volume_id LEFT JOIN metadata_raw m ON m.file_id = f.id
+                    v.label, v.online, f.cloud
+             FROM file f JOIN volume v ON v.id = f.volume_id
              WHERE f.asset_id = ?1 ORDER BY f.role = 'primary' DESC, f.name",
         )?;
         let files = st
@@ -315,17 +490,31 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
                             .into_owned()
                     })
                     .unwrap_or(rel.clone());
-                let meta: Option<String> = r.get(12)?;
+                let file_id: i64 = r.get(0)?;
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?, "path": full, "name": r.get::<_, String>(2)?,
                     "ext": r.get::<_, String>(3)?, "media_class": r.get::<_, String>(4)?,
                     "role": r.get::<_, Option<String>>(5)?, "size": r.get::<_, i64>(6)?,
                     "mtime": r.get::<_, String>(7)?, "state": r.get::<_, String>(8)?,
                     "volume_label": r.get::<_, Option<String>>(10)?, "online": r.get::<_, i64>(11)? != 0,
-                    "metadata": meta.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "cloud": r.get::<_, i64>(12)? != 0,
+                    "metadata": Value::Null,
+                    "_id": file_id,
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        // Full metadata is read on demand (and cached) only for the files of the asset being viewed.
+        let files = files
+            .into_iter()
+            .map(|mut f| {
+                let fid = f["_id"].as_i64().unwrap_or_default();
+                if f["online"].as_bool() == Some(true) && f["state"] == "present" {
+                    f["metadata"] = lib.full_metadata(&c, fid).ok().flatten().unwrap_or(Value::Null);
+                }
+                f.as_object_mut().map(|o| o.remove("_id"));
+                f
+            })
+            .collect::<Vec<_>>();
         Ok(json!({ "asset": asset, "files": files }))
     })
     .await?;
@@ -457,14 +646,15 @@ async fn duplicates(State(lib): State<AppState>, Query(pg): Query<Paging>) -> Ap
     Ok(Json(v))
 }
 
-async fn map_points(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+async fn map_points(State(lib): State<AppState>, Query(f): Query<Filter>) -> ApiResult<Json<Value>> {
     let v = blocking(move || {
         let c = lib.conn()?;
+        let (w, p) = f.sql();
         let mut st = c.prepare(&format!(
-            "SELECT a.id, a.latitude, a.longitude FROM asset a WHERE {VISIBLE} AND a.latitude IS NOT NULL"
+            "SELECT a.id, a.latitude, a.longitude FROM asset a WHERE {w} AND a.latitude IS NOT NULL"
         ))?;
         let rows = st
-            .query_map([], |r| {
+            .query_map(rusqlite::params_from_iter(p), |r| {
                 Ok(json!([r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?]))
             })?
             .collect::<Result<Vec<_>, _>>()?;

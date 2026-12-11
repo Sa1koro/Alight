@@ -17,6 +17,7 @@ pub mod metadata;
 pub mod ops;
 pub mod paths;
 pub mod progress;
+pub mod query;
 pub mod scanner;
 pub mod thumbs;
 pub mod tools;
