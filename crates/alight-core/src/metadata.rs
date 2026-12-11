@@ -103,14 +103,25 @@ impl ExifTool {
             "filename=utf8",
             "-api",
             "LargeFileSupport=1",
+            "-api",
+            "WindowsLongPath=1",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let mut num_args: Vec<String> = ["-json", "-n", "-charset", "filename=utf8", "-api", "LargeFileSupport=1"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let mut num_args: Vec<String> = [
+            "-json",
+            "-n",
+            "-charset",
+            "filename=utf8",
+            "-api",
+            "LargeFileSupport=1",
+            "-api",
+            "WindowsLongPath=1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         num_args.extend(INDEX_TAGS.iter().map(|t| format!("-{t}")));
         for f in files {
             let s = f.to_string_lossy().into_owned();

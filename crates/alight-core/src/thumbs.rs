@@ -102,7 +102,7 @@ fn orient(img: &mut DynamicImage, o: Option<i64>) {
 fn exiftool_binary(path: &Path, tag: &str) -> Result<Vec<u8>> {
     let exe = tools::exiftool().context("ExifTool not found")?;
     let out = tools::quiet_command(&exe)
-        .args(["-b", "-charset", "filename=utf8", tag])
+        .args(["-b", "-charset", "filename=utf8", "-api", "WindowsLongPath=1", tag])
         .arg(path)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
