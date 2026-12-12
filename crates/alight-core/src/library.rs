@@ -326,11 +326,11 @@ impl Library {
             return Ok(());
         }
         if ExifTool::spawn().is_err() {
-            p.error("没有找到 ExifTool，拍摄时间只能根据文件名和修改时间推断".into());
-            conn.execute(
-                "UPDATE file SET meta_status = 'failed' WHERE meta_status = 'pending'",
-                [],
-            )?;
+            // Leave the files pending: they are read on the first scan after ExifTool is installed.
+            p.error(
+                "没有找到 ExifTool，拍摄时间暂时只能根据文件名和修改时间推断。装好 ExifTool 后重新扫描会自动补读"
+                    .into(),
+            );
             return Ok(());
         }
 

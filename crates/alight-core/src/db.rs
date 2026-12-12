@@ -5,7 +5,11 @@ use rusqlite::Connection;
 
 const SCHEMA: &str = include_str!("schema.sql");
 /// Migrations applied in order; entry i upgrades from version i + 1 to i + 2.
-const MIGRATIONS: &[&str] = &[include_str!("migrate_v2.sql"), include_str!("migrate_v3.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrate_v2.sql"),
+    include_str!("migrate_v3.sql"),
+    include_str!("migrate_v4.sql"),
+];
 pub const SCHEMA_VERSION: i64 = 1 + MIGRATIONS.len() as i64;
 
 /// Open (and create or migrate) the library database.
