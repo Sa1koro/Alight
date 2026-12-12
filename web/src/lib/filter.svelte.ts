@@ -12,6 +12,11 @@ export type Filter = {
   q?: string;
   favorite?: boolean;
   dir?: string;
+  /** Tag ids; '(none)' = untagged. */
+  tag?: string[];
+  album?: string;
+  /** Minimum star rating. */
+  rating?: string;
 };
 
 export const filter = $state<{ f: Filter }>({ f: {} });

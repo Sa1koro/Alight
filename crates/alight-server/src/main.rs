@@ -479,7 +479,7 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
         )?;
         let mut st = c.prepare(
             "SELECT f.id, f.rel_path, f.name, f.ext, f.media_class, f.role, f.size, f.mtime, f.state, v.last_mount,
-                    v.label, v.online, f.cloud
+                    v.label, v.online, f.cloud, f.volume_id
              FROM file f JOIN volume v ON v.id = f.volume_id
              WHERE f.asset_id = ?1 ORDER BY f.role = 'primary' DESC, f.name",
         )?;
@@ -502,6 +502,7 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
                     "mtime": r.get::<_, String>(7)?, "state": r.get::<_, String>(8)?,
                     "volume_label": r.get::<_, Option<String>>(10)?, "online": r.get::<_, i64>(11)? != 0,
                     "cloud": r.get::<_, i64>(12)? != 0,
+                    "volume_id": r.get::<_, i64>(13)?, "rel_path": rel,
                     "metadata": Value::Null,
                     "_id": file_id,
                 }))
