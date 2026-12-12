@@ -241,3 +241,53 @@ fn cross_drive_move_copies_verifies_sets_aside_and_undoes() {
         .unwrap();
     assert_eq!(tags, 1);
 }
+
+#[test]
+fn eagle_import_matches_by_content() {
+    let t = tempfile::tempdir().unwrap();
+    let media = t.path().join("media");
+    png(&media.join("x/sunset.png"), [200, 100, 0]);
+    png(&media.join("x/other.png"), [0, 100, 200]);
+    // Eagle keeps its own renamed copy of the file.
+    let eagle = t.path().join("My.library");
+    let info = eagle.join("images/KABC123.info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::copy(media.join("x/sunset.png"), info.join("夕阳.png")).unwrap();
+    let size = std::fs::metadata(info.join("夕阳.png")).unwrap().len();
+    std::fs::write(
+        info.join("metadata.json"),
+        format!(
+            r#"{{"id":"KABC123","name":"夕阳","ext":"png","size":{size},"tags":["海边","日落"],
+               "folders":["F1"],"annotation":"那年夏天","star":4,"isDeleted":false}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        eagle.join("metadata.json"),
+        r#"{"folders":[{"id":"F0","name":"旅行","children":[{"id":"F1","name":"2019 厦门","children":[]}]}]}"#,
+    )
+    .unwrap();
+
+    let lib = Library::open(&t.path().join("lib")).unwrap();
+    lib.add_root(&media).unwrap();
+    run(&lib);
+    let dry = lib.import_eagle(t.path(), true).unwrap();
+    assert_eq!((dry.items, dry.matched, dry.tags_applied), (1, 1, 2));
+    assert!(lib.tags().unwrap().is_empty(), "dry run writes nothing");
+    let r = lib.import_eagle(&eagle, false).unwrap();
+    assert_eq!(r.matched, 1);
+    let asset = asset_of(&lib, file_id(&lib, "x/sunset.png"));
+    let c = lib.conn().unwrap();
+    let (notes, rating): (String, i64) = c
+        .query_row("SELECT notes, rating FROM asset WHERE id = ?1", [asset], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((notes.as_str(), rating), ("那年夏天", 4));
+    let names: Vec<String> = lib.asset_tags(&c, asset).unwrap().into_iter().map(|t| t.name).collect();
+    assert_eq!(names, vec!["日落", "海边"]);
+    assert_eq!(lib.albums().unwrap()[0].name, "旅行/2019 厦门");
+    // Importing again changes nothing.
+    let again = lib.import_eagle(&eagle, false).unwrap();
+    assert_eq!(again.notes_applied, 0);
+}

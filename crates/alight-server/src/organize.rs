@@ -18,6 +18,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/albums", get(list_albums).post(create_album))
         .route("/api/albums/{id}", patch(rename_album).delete(delete_album))
         .route("/api/albums/{id}/assets", post(album_assets))
+        .route("/api/import/eagle", post(import_eagle))
 }
 
 async fn list_tags(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
@@ -155,4 +156,23 @@ async fn album_assets(
 ) -> ApiResult<Json<Value>> {
     blocking(move || lib.album_assets(id, &b.add, &b.remove)).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct EagleBody {
+    /// The `.library` folder, or a folder containing one.
+    path: String,
+    /// Default true: report what would be imported without writing anything.
+    #[serde(default = "yes")]
+    dry_run: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Copy tags, folders (as albums), notes and ratings from an Eagle library onto matching files.
+async fn import_eagle(State(lib): State<AppState>, Json(b): Json<EagleBody>) -> ApiResult<Json<Value>> {
+    let report = blocking(move || lib.import_eagle(std::path::Path::new(&b.path), b.dry_run)).await?;
+    Ok(Json(json!(report)))
 }
