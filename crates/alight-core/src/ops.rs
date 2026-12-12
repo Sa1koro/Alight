@@ -24,6 +24,8 @@ pub const QUARANTINE_DIR: &str = ".alight-quarantine";
 #[derive(Serialize, Debug, Clone)]
 pub struct PlanItem {
     pub seq: i64,
+    /// rename | copy (to another drive, original set aside) | uncopy (undo of copy)
+    pub action: String,
     pub file_id: Option<i64>,
     pub src: String,
     pub dst: String,
@@ -138,6 +140,75 @@ fn root_for(conn: &Connection, volume_id: i64, rel: &str) -> Result<Option<i64>>
         .filter(|(_, r)| r.is_empty() || rel == r || rel.starts_with(&format!("{r}/")))
         .max_by_key(|(_, r)| r.len())
         .map(|(id, _)| id))
+}
+
+struct Item {
+    id: i64,
+    file_id: Option<i64>,
+    volume_id: i64,
+    src_rel: String,
+    dst_rel: String,
+    size: i64,
+    mtime: String,
+    status: String,
+    action: String,
+    dst_volume_id: Option<i64>,
+    aside_rel: Option<String>,
+    aside_dst_rel: Option<String>,
+    hash: Option<String>,
+}
+
+enum Outcome {
+    Done,
+    Skipped(String),
+    Failed(String),
+}
+
+fn journal(conn: &Connection, item: i64, status: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE operation_item SET status = ?2, error = NULL WHERE id = ?1",
+        params![item, status],
+    )?;
+    Ok(())
+}
+
+/// The source must still be the file that was planned.
+fn unchanged(path: &Path, size: i64, mtime: &str) -> Option<String> {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let mt = m.modified().map(fmt_time).unwrap_or_default();
+            (m.len() as i64 != size || mt != mtime).then(|| "文件在建立计划后被改动过".to_string())
+        }
+        Err(_) => Some("原文件已不存在".into()),
+    }
+}
+
+fn ensure_parent(p: &Path) -> Result<()> {
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("无法创建文件夹 {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn partial_path(dst: &Path) -> PathBuf {
+    let mut s = dst.as_os_str().to_owned();
+    s.push(".alight-partial");
+    PathBuf::from(s)
+}
+
+/// Where a file goes when set aside by operation `op`: the quarantine folder inside the
+/// added folder (on the same volume) that holds it.
+fn quarantine_path(conn: &Connection, volume_id: i64, rel: &str, op: i64) -> Result<String> {
+    let root_id = root_for(conn, volume_id, rel)?.context("文件不在任何已添加的素材文件夹里")?;
+    let root: String = conn.query_row("SELECT rel_path FROM library_root WHERE id = ?1", [root_id], |r| {
+        r.get(0)
+    })?;
+    Ok(if root.is_empty() {
+        format!("{QUARANTINE_DIR}/{op}/{rel}")
+    } else {
+        let inner = rel.strip_prefix(&format!("{root}/")).unwrap_or(rel);
+        format!("{root}/{QUARANTINE_DIR}/{op}/{inner}")
+    })
 }
 
 impl Library {
@@ -344,11 +415,11 @@ impl Library {
                 });
                 continue;
             }
-            if files.iter().any(|f| f.volume_id != dest_vid) {
+            if files.iter().any(|f| f.volume_id != dest_vid && f.state != "present") {
                 problems.push(Problem {
                     file_id: Some(first.id),
                     path,
-                    reason: "跨硬盘移动会在后续版本支持（需要复制并校验）".into(),
+                    reason: "文件状态不对，无法复制".into(),
                 });
                 continue;
             }
@@ -392,14 +463,53 @@ impl Library {
             }
         }
 
+        // Copies to another drive need room there (with a 1 GiB margin).
+        let copy_bytes: i64 = items
+            .iter()
+            .filter(|(f, _)| f.volume_id != dest_vid)
+            .map(|(f, _)| f.size)
+            .sum();
+        if copy_bytes > 0 {
+            if let Some(free) = volume::free_space(&probe) {
+                if copy_bytes as u64 + (1 << 30) > free {
+                    bail!(
+                        "目标硬盘空间不够：需要复制 {:.1} GB，只剩 {:.1} GB",
+                        copy_bytes as f64 / 1e9,
+                        free as f64 / 1e9
+                    );
+                }
+            }
+        }
+
         let tx = conn.transaction()?;
         let op = self.new_op(&tx, "move", None, note)?;
         for (seq, (f, dst)) in items.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO operation_item (operation_id, seq, file_id, volume_id, src_rel, dst_rel, size, mtime)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![op, seq as i64, f.id, f.volume_id, f.rel_path, dst, f.size, f.mtime],
-            )?;
+            if f.volume_id == dest_vid {
+                tx.execute(
+                    "INSERT INTO operation_item (operation_id, seq, file_id, volume_id, src_rel, dst_rel, size, mtime)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![op, seq as i64, f.id, f.volume_id, f.rel_path, dst, f.size, f.mtime],
+                )?;
+            } else {
+                let aside = quarantine_path(&tx, f.volume_id, &f.rel_path, op)?;
+                tx.execute(
+                    "INSERT INTO operation_item (operation_id, seq, file_id, volume_id, src_rel, dst_rel, size, mtime,
+                       action, dst_volume_id, aside_rel)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'copy', ?9, ?10)",
+                    params![
+                        op,
+                        seq as i64,
+                        f.id,
+                        f.volume_id,
+                        f.rel_path,
+                        dst,
+                        f.size,
+                        f.mtime,
+                        dest_vid,
+                        aside
+                    ],
+                )?;
+            }
         }
         tx.commit()?;
         let mut v = self.op_view(op)?;
@@ -416,19 +526,29 @@ impl Library {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?;
         let mut st = conn.prepare(
-            "SELECT seq, file_id, volume_id, src_rel, dst_rel, size, status, error FROM operation_item
-             WHERE operation_id = ?1 ORDER BY seq",
+            "SELECT seq, file_id, volume_id, src_rel, dst_rel, size, status, error, action, dst_volume_id, aside_rel
+             FROM operation_item WHERE operation_id = ?1 ORDER BY seq",
         )?;
         let items: Vec<PlanItem> = st
             .query_map([op], |r| {
                 let vid: i64 = r.get(2)?;
                 let src: String = r.get(3)?;
                 let dst: String = r.get(4)?;
+                let action: String = r.get(8)?;
+                let dst_vid: Option<i64> = r.get(9)?;
+                let aside: Option<String> = r.get(10)?;
+                // For an undo of a copy, show the copy being put away as the source.
+                let (src_vid, src_rel, dst_vid) = match action.as_str() {
+                    "copy" => (vid, src, dst_vid.unwrap_or(vid)),
+                    "uncopy" => (dst_vid.unwrap_or(vid), aside.unwrap_or(src), vid),
+                    _ => (vid, src, vid),
+                };
                 Ok(PlanItem {
                     seq: r.get(0)?,
+                    action,
                     file_id: r.get(1)?,
-                    src: self.mount_path(&mounts, vid, &src),
-                    dst: self.mount_path(&mounts, vid, &dst),
+                    src: self.mount_path(&mounts, src_vid, &src_rel),
+                    dst: self.mount_path(&mounts, dst_vid, &dst),
                     size: r.get(5)?,
                     status: r.get(6)?,
                     error: r.get(7)?,
@@ -516,20 +636,11 @@ impl Library {
         };
         conn.execute("UPDATE operation SET status = 'running' WHERE id = ?1", [op])?;
 
-        struct Item {
-            id: i64,
-            file_id: Option<i64>,
-            volume_id: i64,
-            src_rel: String,
-            dst_rel: String,
-            size: i64,
-            mtime: String,
-            status: String,
-        }
         let items: Vec<Item> = {
             let mut st = conn.prepare(
-                "SELECT id, file_id, volume_id, src_rel, dst_rel, size, mtime, status FROM operation_item
-                 WHERE operation_id = ?1 AND status IN ('planned', 'in_progress') ORDER BY seq",
+                "SELECT id, file_id, volume_id, src_rel, dst_rel, size, mtime, status, action, dst_volume_id,
+                        aside_rel, aside_dst_rel, hash
+                 FROM operation_item WHERE operation_id = ?1 AND status IN ('planned', 'in_progress') ORDER BY seq",
             )?;
             let rows = st.query_map([op], |r| {
                 Ok(Item {
@@ -541,104 +652,87 @@ impl Library {
                     size: r.get(5)?,
                     mtime: r.get(6)?,
                     status: r.get(7)?,
+                    action: r.get(8)?,
+                    dst_volume_id: r.get(9)?,
+                    aside_rel: r.get(10)?,
+                    aside_dst_rel: r.get(11)?,
+                    hash: r.get(12)?,
                 })
             })?;
             rows.collect::<Result<_, _>>()?
         };
 
-        if kind == "quarantine" {
+        if kind == "quarantine" || items.iter().any(|i| i.action != "rename") {
             self.write_quarantine_manifest(&conn, &mounts, op)?;
         }
 
         let mut dirty: BTreeSet<(i64, String)> = BTreeSet::new();
         for it in &items {
-            let set = |conn: &Connection, status: &str, err: Option<&str>| -> Result<()> {
+            let result = match it.action.as_str() {
+                "copy" => self.exec_copy(&conn, &mounts, it),
+                "uncopy" => self.exec_uncopy(&conn, &mounts, it),
+                _ => self.exec_rename(&conn, &mounts, it),
+            };
+            let outcome = match result {
+                Ok(o) => o,
+                Err(e) => Outcome::Failed(format!("{e:#}")),
+            };
+            let (status, err) = match &outcome {
+                Outcome::Done => ("done", None),
+                Outcome::Skipped(m) => ("skipped", Some(m.as_str())),
+                Outcome::Failed(m) => ("failed", Some(m.as_str())),
+            };
+            if !matches!(outcome, Outcome::Done) {
                 conn.execute(
                     "UPDATE operation_item SET status = ?2, error = ?3 WHERE id = ?1",
                     params![it.id, status, err],
                 )?;
-                Ok(())
-            };
-            let Some(mount) = mounts.get(&it.volume_id) else {
-                set(&conn, "failed", Some("硬盘没有连接"))?;
                 continue;
-            };
-            let src = paths::join(mount, &it.src_rel);
-            let dst = paths::join(mount, &it.dst_rel);
-
-            let mut already_done = false;
-            if it.status == "in_progress" {
-                // Interrupted last time: look at the disk to see how far it got.
-                match (src.exists(), dst.exists()) {
-                    (false, true) => already_done = true,
-                    (true, false) => {}
-                    (true, true) => {
-                        set(&conn, "failed", Some("原位置和目标位置都有文件，请手动检查"))?;
-                        continue;
-                    }
-                    (false, false) => {
-                        set(&conn, "failed", Some("原位置和目标位置都找不到文件"))?;
-                        continue;
-                    }
-                }
-            }
-            if !already_done {
-                match std::fs::metadata(&src) {
-                    Ok(m) => {
-                        let mt = m.modified().map(fmt_time).unwrap_or_default();
-                        if m.len() as i64 != it.size || mt != it.mtime {
-                            set(&conn, "skipped", Some("文件在建立计划后被改动过"))?;
-                            continue;
-                        }
-                    }
-                    Err(_) => {
-                        set(&conn, "skipped", Some("原文件已不存在"))?;
-                        continue;
-                    }
-                }
-                if dst.exists() {
-                    set(&conn, "skipped", Some("目标位置已有同名文件"))?;
-                    continue;
-                }
-                if let Some(parent) = dst.parent() {
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        set(&conn, "failed", Some(&format!("无法创建文件夹: {e}")))?;
-                        continue;
-                    }
-                }
-                set(&conn, "in_progress", None)?;
-                if let Err(e) = fsops::rename_noreplace(&src, &dst) {
-                    set(&conn, "failed", Some(&format!("移动失败: {e}")))?;
-                    continue;
-                }
             }
 
             // Record the new location in the same transaction as the journal entry.
+            let (new_vid, new_rel) = match it.action.as_str() {
+                "copy" => (it.dst_volume_id.unwrap_or(it.volume_id), it.dst_rel.clone()),
+                _ => (it.volume_id, it.dst_rel.clone()),
+            };
             let tx = conn.transaction()?;
             tx.execute(
                 "UPDATE operation_item SET status = 'done', error = NULL WHERE id = ?1",
                 [it.id],
             )?;
             if let Some(fid) = it.file_id {
-                let name = it.dst_rel.rsplit('/').next().unwrap_or(&it.dst_rel).to_string();
+                let name = new_rel.rsplit('/').next().unwrap_or(&new_rel).to_string();
                 let (stem, _) = paths::split_name(&name);
-                let dir = paths::parent_rel(&it.dst_rel).to_string();
+                let dir = paths::parent_rel(&new_rel).to_string();
                 let state = match effective.as_str() {
                     "quarantine" => "quarantined",
                     _ => "present",
                 };
                 let root = if state == "present" {
-                    root_for(&tx, it.volume_id, &it.dst_rel)?
+                    root_for(&tx, new_vid, &new_rel)?
                 } else {
                     None
                 };
+                // A copy is a new file on disk with its own file ID.
+                let disk_id = if new_vid != it.volume_id || it.action == "uncopy" {
+                    mounts.get(&new_vid).and_then(|m| {
+                        let p = paths::join(m, &new_rel);
+                        std::fs::metadata(&p).ok().and_then(|md| volume::file_id(&p, &md))
+                    })
+                } else {
+                    None
+                };
+                let (old_vid, old_dir): (i64, String) =
+                    tx.query_row("SELECT volume_id, dir_rel FROM file WHERE id = ?1", [fid], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
                 tx.execute(
-                    "UPDATE file SET rel_path = ?2, dir_rel = ?3, name = ?4, stem_lower = ?5, state = ?6,
-                       root_id = COALESCE(?7, root_id) WHERE id = ?1",
-                    params![fid, it.dst_rel, dir, name, stem, state, root],
+                    "UPDATE file SET volume_id = ?2, rel_path = ?3, dir_rel = ?4, name = ?5, stem_lower = ?6, state = ?7,
+                       root_id = COALESCE(?8, root_id), file_id = COALESCE(?9, file_id) WHERE id = ?1",
+                    params![fid, new_vid, new_rel, dir, name, stem, state, root, disk_id],
                 )?;
-                dirty.insert((it.volume_id, paths::parent_rel(&it.src_rel).to_string()));
-                dirty.insert((it.volume_id, dir));
+                dirty.insert((old_vid, old_dir));
+                dirty.insert((new_vid, dir));
             }
             tx.commit()?;
         }
@@ -668,6 +762,132 @@ impl Library {
         self.op_view(op)
     }
 
+    fn mount<'a>(&self, mounts: &'a HashMap<i64, PathBuf>, vid: i64) -> Result<&'a PathBuf> {
+        mounts.get(&vid).context("硬盘没有连接")
+    }
+
+    /// Same-volume rename, never overwriting.
+    fn exec_rename(&self, conn: &Connection, mounts: &HashMap<i64, PathBuf>, it: &Item) -> Result<Outcome> {
+        let mount = self.mount(mounts, it.volume_id)?;
+        let src = paths::join(mount, &it.src_rel);
+        let dst = paths::join(mount, &it.dst_rel);
+        if it.status == "in_progress" {
+            // Interrupted last time: look at the disk to see how far it got.
+            match (src.exists(), dst.exists()) {
+                (false, true) => return Ok(Outcome::Done),
+                (true, false) => {}
+                (true, true) => return Ok(Outcome::Failed("原位置和目标位置都有文件，请手动检查".into())),
+                (false, false) => return Ok(Outcome::Failed("原位置和目标位置都找不到文件".into())),
+            }
+        }
+        if let Some(why) = unchanged(&src, it.size, &it.mtime) {
+            return Ok(Outcome::Skipped(why));
+        }
+        if dst.exists() {
+            return Ok(Outcome::Skipped("目标位置已有同名文件".into()));
+        }
+        ensure_parent(&dst)?;
+        journal(conn, it.id, "in_progress")?;
+        fsops::rename_noreplace(&src, &dst).context("移动失败")?;
+        Ok(Outcome::Done)
+    }
+
+    /// Cross-volume move: copy to the other drive, verify by hash, then set the original aside
+    /// in its own drive's quarantine. Nothing is deleted.
+    fn exec_copy(&self, conn: &Connection, mounts: &HashMap<i64, PathBuf>, it: &Item) -> Result<Outcome> {
+        let src_mount = self.mount(mounts, it.volume_id)?;
+        let dst_mount = self.mount(mounts, it.dst_volume_id.context("missing target drive")?)?;
+        let src = paths::join(src_mount, &it.src_rel);
+        let aside = paths::join(src_mount, it.aside_rel.as_deref().context("missing aside path")?);
+        let dst = paths::join(dst_mount, &it.dst_rel);
+        let tmp = partial_path(&dst);
+
+        if it.status == "in_progress" {
+            match (src.exists(), aside.exists(), dst.exists()) {
+                (false, true, true) => return Ok(Outcome::Done),
+                (true, false, true) => {
+                    // Copied but the original was not set aside yet: check the copy, then finish.
+                    let ok = it
+                        .hash
+                        .as_deref()
+                        .is_some_and(|h| fsops::hash_file(&dst).map(|d| d == h).unwrap_or(false));
+                    if !ok {
+                        return Ok(Outcome::Failed("目标位置的副本无法确认完整，请手动检查".into()));
+                    }
+                    ensure_parent(&aside)?;
+                    fsops::rename_noreplace(&src, &aside).context("复制完成，但无法把原文件移入隔离区")?;
+                    return Ok(Outcome::Done);
+                }
+                (true, false, false) => {
+                    let _ = std::fs::remove_file(&tmp); // our own partial copy
+                }
+                _ => return Ok(Outcome::Failed("中断后的状态无法自动判断，请手动检查".into())),
+            }
+        }
+        if let Some(why) = unchanged(&src, it.size, &it.mtime) {
+            return Ok(Outcome::Skipped(why));
+        }
+        if dst.exists() {
+            return Ok(Outcome::Skipped("目标位置已有同名文件".into()));
+        }
+        if aside.exists() {
+            return Ok(Outcome::Failed("隔离区里已有同名文件".into()));
+        }
+        ensure_parent(&dst)?;
+        ensure_parent(&aside)?;
+        journal(conn, it.id, "in_progress")?;
+        let hash = fsops::copy_verified(&src, &tmp).context("复制失败")?;
+        conn.execute(
+            "UPDATE operation_item SET hash = ?2 WHERE id = ?1",
+            params![it.id, hash],
+        )?;
+        if let Err(e) = fsops::rename_noreplace(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::Error::new(e).context("无法放到目标位置"));
+        }
+        fsops::rename_noreplace(&src, &aside).context("复制完成，但无法把原文件移入隔离区")?;
+        Ok(Outcome::Done)
+    }
+
+    /// Undo of a copy: put the original back, then set the copy aside on its drive.
+    fn exec_uncopy(&self, conn: &Connection, mounts: &HashMap<i64, PathBuf>, it: &Item) -> Result<Outcome> {
+        let orig_mount = self.mount(mounts, it.volume_id)?;
+        let copy_vid = it.dst_volume_id.context("missing copy drive")?;
+        let copy_mount = self.mount(mounts, copy_vid)?;
+        let aside = paths::join(orig_mount, &it.src_rel);
+        let orig = paths::join(orig_mount, &it.dst_rel);
+        let copy = paths::join(copy_mount, it.aside_rel.as_deref().context("missing copy path")?);
+        let copy_aside = paths::join(
+            copy_mount,
+            it.aside_dst_rel.as_deref().context("missing copy aside path")?,
+        );
+
+        let restored = !aside.exists() && orig.exists();
+        let copy_put_away = !copy.exists() && copy_aside.exists();
+        if it.status == "in_progress" && restored && copy_put_away {
+            return Ok(Outcome::Done);
+        }
+        if !restored {
+            if !aside.exists() {
+                return Ok(Outcome::Failed("隔离区里找不到原文件".into()));
+            }
+            if orig.exists() {
+                return Ok(Outcome::Skipped("原位置已有同名文件".into()));
+            }
+            ensure_parent(&orig)?;
+            journal(conn, it.id, "in_progress")?;
+            fsops::rename_noreplace(&aside, &orig).context("无法把原文件放回原处")?;
+        }
+        if !copy_put_away {
+            if copy.exists() {
+                ensure_parent(&copy_aside)?;
+                journal(conn, it.id, "in_progress")?;
+                fsops::rename_noreplace(&copy, &copy_aside).context("原文件已放回，但无法把副本移入隔离区")?;
+            }
+        }
+        Ok(Outcome::Done)
+    }
+
     /// Reverse the finished items of an operation, newest first.
     pub fn undo_op(&self, op: i64) -> Result<OpView> {
         let mut conn = self.conn()?;
@@ -693,12 +913,55 @@ impl Library {
             None => {
                 let tx = conn.transaction()?;
                 let u = self.new_op(&tx, "undo", Some(op), None)?;
-                tx.execute(
-                    "INSERT INTO operation_item (operation_id, seq, file_id, volume_id, src_rel, dst_rel, size, mtime)
-                     SELECT ?2, ROW_NUMBER() OVER (ORDER BY seq DESC), file_id, volume_id, dst_rel, src_rel, size, mtime
-                     FROM operation_item WHERE operation_id = ?1 AND status = 'done'",
-                    params![op, u],
-                )?;
+                type Done = (
+                    Option<i64>,
+                    i64,
+                    String,
+                    String,
+                    i64,
+                    String,
+                    String,
+                    Option<i64>,
+                    Option<String>,
+                );
+                let done: Vec<Done> = {
+                    let mut st = tx.prepare(
+                        "SELECT file_id, volume_id, src_rel, dst_rel, size, mtime, action, dst_volume_id, aside_rel
+                         FROM operation_item WHERE operation_id = ?1 AND status = 'done' ORDER BY seq DESC",
+                    )?;
+                    let rows = st.query_map([op], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    })?;
+                    rows.collect::<Result<_, _>>()?
+                };
+                for (seq, (fid, vid, src, dst, size, mtime, action, dvid, aside)) in done.into_iter().enumerate() {
+                    if action == "copy" {
+                        let copy_vid = dvid.context("missing target drive")?;
+                        let copy_aside = quarantine_path(&tx, copy_vid, &dst, u)?;
+                        tx.execute(
+                            "INSERT INTO operation_item (operation_id, seq, file_id, volume_id, src_rel, dst_rel, size, mtime,
+                               action, dst_volume_id, aside_rel, aside_dst_rel)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'uncopy', ?9, ?10, ?11)",
+                            params![u, seq as i64, fid, vid, aside, src, size, mtime, copy_vid, dst, copy_aside],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO operation_item (operation_id, seq, file_id, volume_id, src_rel, dst_rel, size, mtime)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params![u, seq as i64, fid, vid, dst, src, size, mtime],
+                        )?;
+                    }
+                }
                 tx.commit()?;
                 u
             }
@@ -734,8 +997,16 @@ impl Library {
     /// A JSON list next to the quarantined files, so they can be put back by hand
     /// even if the library database is lost.
     fn write_quarantine_manifest(&self, conn: &Connection, mounts: &HashMap<i64, PathBuf>, op: i64) -> Result<()> {
+        // (volume, original, set-aside path) for every file this operation puts into quarantine.
         let mut st = conn.prepare(
-            "SELECT volume_id, src_rel, dst_rel, size, mtime FROM operation_item WHERE operation_id = ?1 ORDER BY seq",
+            "SELECT volume_id, src_rel, dst_rel, size, mtime FROM operation_item
+               WHERE operation_id = ?1 AND action = 'rename'
+             UNION ALL
+             SELECT volume_id, src_rel, aside_rel, size, mtime FROM operation_item
+               WHERE operation_id = ?1 AND action = 'copy'
+             UNION ALL
+             SELECT dst_volume_id, aside_rel, aside_dst_rel, size, mtime FROM operation_item
+               WHERE operation_id = ?1 AND action = 'uncopy'",
         )?;
         let marker = format!("{QUARANTINE_DIR}/{op}/");
         let mut per_dir: HashMap<(i64, String), Vec<serde_json::Value>> = HashMap::new();

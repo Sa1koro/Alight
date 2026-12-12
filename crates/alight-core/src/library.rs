@@ -227,11 +227,12 @@ impl Library {
                 p,
             )?;
             p.note(format!(
-                "{}: {} 个文件，新增 {}，有变化 {}，消失 {}",
+                "{}: {} 个文件，新增 {}，有变化 {}，被移动或改名 {}，消失 {}",
                 paths::join(mount, rel).display(),
                 stats.seen,
                 stats.new,
                 stats.changed,
+                stats.moved,
                 stats.missing
             ));
             dirty.extend(stats.dirty_dirs);

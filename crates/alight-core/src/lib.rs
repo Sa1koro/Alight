@@ -9,6 +9,7 @@ pub mod ai;
 pub mod dates;
 pub mod db;
 pub mod dedupe;
+pub mod eagle;
 pub mod fsops;
 pub mod grouping;
 pub mod hashing;

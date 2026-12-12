@@ -29,6 +29,11 @@ pub fn file_id(path: &Path, meta: &std::fs::Metadata) -> Option<String> {
     imp::file_id(path, meta)
 }
 
+/// Free bytes available to the user on the volume holding `path` (None if unknown).
+pub fn free_space(path: &Path) -> Option<u64> {
+    imp::free_space(path)
+}
+
 /// True for OneDrive-style cloud placeholders (and other offline files) whose data is not on this disk.
 /// Reading their content would start a download, so the indexer must not open them for reading.
 #[cfg(windows)]
@@ -130,6 +135,20 @@ mod imp {
         }
     }
 
+    pub fn free_space(path: &Path) -> Option<u64> {
+        let p = wide(path.as_os_str());
+        let mut free: u64 = 0;
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                p.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
+
     pub fn file_id(path: &Path, _meta: &std::fs::Metadata) -> Option<String> {
         let p = wide(path.as_os_str());
         unsafe {
@@ -187,5 +206,9 @@ mod imp {
 
     pub fn file_id(_path: &Path, meta: &std::fs::Metadata) -> Option<String> {
         Some(format!("{:x}", meta.ino()))
+    }
+
+    pub fn free_space(_path: &Path) -> Option<u64> {
+        None
     }
 }
