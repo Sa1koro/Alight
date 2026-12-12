@@ -1,0 +1,158 @@
+//! Tags, albums, favourites, ratings and notes. Database only.
+
+use axum::extract::{Path, State};
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{blocking, ApiResult, AppState};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/tags", get(list_tags).post(create_tag))
+        .route("/api/tags/{id}", patch(update_tag).delete(delete_tag))
+        .route("/api/assets/tags", post(tag_assets))
+        .route("/api/assets/update", post(update_assets))
+        .route("/api/albums", get(list_albums).post(create_album))
+        .route("/api/albums/{id}", patch(rename_album).delete(delete_album))
+        .route("/api/albums/{id}/assets", post(album_assets))
+}
+
+async fn list_tags(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!(blocking(move || lib.tags()).await?)))
+}
+
+#[derive(Deserialize)]
+struct TagBody {
+    name: Option<String>,
+    color: Option<String>,
+}
+
+async fn create_tag(State(lib): State<AppState>, Json(b): Json<TagBody>) -> ApiResult<Json<Value>> {
+    let id = blocking(move || lib.create_tag(b.name.as_deref().unwrap_or(""), b.color.as_deref())).await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_tag(
+    State(lib): State<AppState>,
+    Path(id): Path<i64>,
+    Json(b): Json<TagBody>,
+) -> ApiResult<Json<Value>> {
+    let id = blocking(move || lib.update_tag(id, b.name.as_deref(), b.color.as_deref())).await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn delete_tag(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    blocking(move || lib.delete_tag(id)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct TagAssets {
+    asset_ids: Vec<i64>,
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<i64>,
+}
+
+async fn tag_assets(State(lib): State<AppState>, Json(b): Json<TagAssets>) -> ApiResult<Json<Value>> {
+    blocking(move || lib.tag_assets(&b.asset_ids, &b.add, &b.remove, "manual")).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct UpdateAssets {
+    asset_ids: Vec<i64>,
+    favorite: Option<bool>,
+    /// 0..5
+    rating: Option<i64>,
+    notes: Option<String>,
+    hidden: Option<bool>,
+}
+
+async fn update_assets(State(lib): State<AppState>, Json(b): Json<UpdateAssets>) -> ApiResult<Json<Value>> {
+    blocking(move || {
+        let mut c = lib.conn()?;
+        let tx = c.transaction()?;
+        let now = alight_core::db::now();
+        for id in &b.asset_ids {
+            if let Some(f) = b.favorite {
+                tx.execute(
+                    "UPDATE asset SET favorite = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, f as i64, now],
+                )?;
+            }
+            if let Some(r) = b.rating {
+                tx.execute(
+                    "UPDATE asset SET rating = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, r.clamp(0, 5), now],
+                )?;
+            }
+            if let Some(n) = &b.notes {
+                let n = (!n.trim().is_empty()).then_some(n.as_str());
+                tx.execute(
+                    "UPDATE asset SET notes = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, n, now],
+                )?;
+            }
+            if let Some(h) = b.hidden {
+                tx.execute(
+                    "UPDATE asset SET hidden = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, h as i64, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_albums(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!(blocking(move || lib.albums()).await?)))
+}
+
+#[derive(Deserialize)]
+struct AlbumBody {
+    name: String,
+}
+
+async fn create_album(State(lib): State<AppState>, Json(b): Json<AlbumBody>) -> ApiResult<Json<Value>> {
+    let id = blocking(move || lib.create_album(&b.name)).await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn rename_album(
+    State(lib): State<AppState>,
+    Path(id): Path<i64>,
+    Json(b): Json<AlbumBody>,
+) -> ApiResult<Json<Value>> {
+    blocking(move || lib.rename_album(id, &b.name)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_album(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    blocking(move || lib.delete_album(id)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct AlbumAssets {
+    #[serde(default)]
+    add: Vec<i64>,
+    #[serde(default)]
+    remove: Vec<i64>,
+}
+
+async fn album_assets(
+    State(lib): State<AppState>,
+    Path(id): Path<i64>,
+    Json(b): Json<AlbumAssets>,
+) -> ApiResult<Json<Value>> {
+    blocking(move || lib.album_assets(id, &b.add, &b.remove)).await?;
+    Ok(Json(json!({ "ok": true })))
+}

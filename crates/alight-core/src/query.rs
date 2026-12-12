@@ -37,6 +37,12 @@ pub struct Filter {
     pub favorite: Option<String>,
     /// Bounding box `west,south,east,north` in degrees.
     pub bbox: Option<String>,
+    /// Tag ids; an asset matches if it has any of them. `(none)` = untagged.
+    pub tag: Option<String>,
+    /// Album (collection) id.
+    pub album: Option<String>,
+    /// Minimum star rating 1..5.
+    pub rating: Option<String>,
 }
 
 pub const VISIBLE: &str =
@@ -136,6 +142,34 @@ impl Filter {
         if truthy(&self.favorite) == Some(true) {
             w.push("a.favorite = 1".into());
         }
+        let tags = values(&self.tag);
+        if !tags.is_empty() {
+            let ids: Vec<i64> = tags.iter().filter_map(|t| t.parse().ok()).collect();
+            let mut parts = Vec::new();
+            if !ids.is_empty() {
+                parts.push(format!(
+                    "EXISTS (SELECT 1 FROM asset_tag xt WHERE xt.asset_id = a.id AND xt.tag_id IN ({}))",
+                    vec!["?"; ids.len()].join(",")
+                ));
+                p.extend(ids.into_iter().map(Sql::Integer));
+            }
+            if tags.iter().any(|t| t == NONE) {
+                parts.push("NOT EXISTS (SELECT 1 FROM asset_tag xt WHERE xt.asset_id = a.id)".into());
+            }
+            if !parts.is_empty() {
+                w.push(format!("({})", parts.join(" OR ")));
+            }
+        }
+        if let Some(id) = self.album.as_deref().and_then(|s| s.parse::<i64>().ok()) {
+            w.push(
+                "EXISTS (SELECT 1 FROM collection_asset xc WHERE xc.asset_id = a.id AND xc.collection_id = ?)".into(),
+            );
+            p.push(Sql::Integer(id));
+        }
+        if let Some(r) = self.rating.as_deref().and_then(|s| s.parse::<i64>().ok()) {
+            w.push("a.rating >= ?".into());
+            p.push(Sql::Integer(r));
+        }
         if let Some(b) = &self.bbox {
             let n: Vec<f64> = b.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             if let [west, south, east, north] = n[..] {
@@ -209,6 +243,23 @@ pub fn facets(conn: &Connection, f: &Filter) -> Result<BTreeMap<&'static str, Ve
             list.sort_by(|a, b| b.value.cmp(&a.value));
         }
         out.insert(name, list);
+    }
+    {
+        let mut g = f.clone();
+        g.tag = None;
+        let (w, p) = g.sql();
+        let mut st = conn.prepare(&format!(
+            "SELECT t.id, t.name, COUNT(*) FROM asset a JOIN asset_tag x ON x.asset_id = a.id JOIN tag t ON t.id = x.tag_id
+             WHERE {w} GROUP BY t.id ORDER BY 3 DESC LIMIT 500"
+        ))?;
+        let rows = st.query_map(rusqlite::params_from_iter(p), |r| {
+            Ok(FacetValue {
+                value: r.get::<_, i64>(0)?.to_string(),
+                label: r.get(1)?,
+                count: r.get(2)?,
+            })
+        })?;
+        out.insert("tag", rows.collect::<Result<Vec<_>, _>>()?);
     }
     let (w, p) = {
         let mut g = f.clone();

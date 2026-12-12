@@ -36,6 +36,8 @@ struct Args {
     web: Option<PathBuf>,
 }
 
+mod organize;
+
 type AppState = Arc<Library>;
 
 struct ApiError(anyhow::Error);
@@ -97,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/folders", get(folders))
         .route("/api/assets", get(list_assets))
         .route("/api/assets/brief", post(assets_brief))
+        .merge(organize::router())
         .route("/api/ops", get(list_ops))
         .route("/api/ops/quarantine-duplicates", post(plan_quarantine))
         .route("/api/ops/move", post(plan_move))
@@ -516,6 +519,20 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
                 f
             })
             .collect::<Vec<_>>();
+        let mut asset = asset;
+        asset["tags"] = json!(lib.asset_tags(&c, id)?);
+        asset["notes"] = json!(c.query_row("SELECT notes FROM asset WHERE id = ?1", [id], |r| r
+            .get::<_, Option<String>>(0))?);
+        let mut st = c.prepare(
+            "SELECT c.id, c.name FROM collection_asset x JOIN collection c ON c.id = x.collection_id
+             WHERE x.asset_id = ?1 ORDER BY c.name",
+        )?;
+        let albums = st
+            .query_map([id], |r| {
+                Ok(json!({ "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)? }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        asset["albums"] = json!(albums);
         Ok(json!({ "asset": asset, "files": files }))
     })
     .await?;
