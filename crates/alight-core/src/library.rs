@@ -227,10 +227,11 @@ impl Library {
                 p,
             )?;
             p.note(format!(
-                "{}: {} 个文件，新增或变化 {}，消失 {}",
+                "{}: {} 个文件，新增 {}，有变化 {}，消失 {}",
                 paths::join(mount, rel).display(),
                 stats.seen,
-                stats.new_or_changed,
+                stats.new,
+                stats.changed,
                 stats.missing
             ));
             dirty.extend(stats.dirty_dirs);
@@ -247,14 +248,8 @@ impl Library {
 
         lap("扫描");
 
-        // 2. Metadata.
-        dirty.extend(self.extract_metadata(&mut conn, &mounts)?);
-        lap("读取元数据");
-        if p.cancelled() {
-            return Ok(());
-        }
-
-        // 3. Grouping into assets.
+        // 2. Group right away so new files show up in the timeline before their EXIF is read.
+        //    Dates are provisional (file name or modification time) until step 3 regroups the folder.
         p.set_stage("整理成照片和视频", dirty.len() as u64);
         for (vid, dir) in &dirty {
             if p.cancelled() {
@@ -268,6 +263,14 @@ impl Library {
             [],
         )?;
         lap("整理");
+
+        // 3. Metadata. Each folder is regrouped as soon as all of its files have been read,
+        //    so real capture dates and GPS appear progressively.
+        self.extract_metadata(&mut conn, &mounts)?;
+        lap("读取元数据");
+        if p.cancelled() {
+            return Ok(());
+        }
 
         // 4. Thumbnails.
         self.make_thumbnails(&mut conn, &mounts)?;
@@ -285,18 +288,16 @@ impl Library {
 
     /// Read the indexed tags of every pending file. Returns the folders whose files got new metadata,
     /// which then need regrouping.
-    fn extract_metadata(
-        &self,
-        conn: &mut Connection,
-        mounts: &HashMap<i64, PathBuf>,
-    ) -> Result<BTreeSet<(i64, String)>> {
+    fn extract_metadata(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>) -> Result<()> {
         let p = &self.progress;
         // Cloud placeholders are never opened for reading: that would download them.
         conn.execute(
             "UPDATE file SET meta_status = 'cloud' WHERE meta_status = 'pending' AND cloud = 1",
             [],
         )?;
-        let mut touched = BTreeSet::new();
+        // Files still to read per folder; a folder is regrouped when its count reaches zero.
+        let mut remaining: HashMap<(i64, String), usize> = HashMap::new();
+        let mut dir_of: HashMap<i64, (i64, String)> = HashMap::new();
         let pending: Vec<(i64, PathBuf)> = {
             let mut st = conn.prepare(
                 "SELECT id, volume_id, rel_path, dir_rel FROM file
@@ -314,14 +315,15 @@ impl Library {
             rows.filter_map(|r| r.ok())
                 .filter_map(|(id, vid, rel, dir)| {
                     let m = mounts.get(&vid)?;
-                    touched.insert((vid, dir));
+                    *remaining.entry((vid, dir.clone())).or_default() += 1;
+                    dir_of.insert(id, (vid, dir));
                     Some((id, paths::join(m, &rel)))
                 })
                 .collect()
         };
         p.set_stage("读取 EXIF 元数据", pending.len() as u64);
         if pending.is_empty() {
-            return Ok(touched);
+            return Ok(());
         }
         if ExifTool::spawn().is_err() {
             p.error("没有找到 ExifTool，拍摄时间只能根据文件名和修改时间推断".into());
@@ -329,7 +331,7 @@ impl Library {
                 "UPDATE file SET meta_status = 'failed' WHERE meta_status = 'pending'",
                 [],
             )?;
-            return Ok(touched);
+            return Ok(());
         }
 
         type Batch = Vec<(i64, PathBuf)>;
@@ -400,11 +402,32 @@ impl Library {
             }
             t.commit()?;
             p.inc(batch.len() as u64);
+            for (id, _) in &batch {
+                let Some(key) = dir_of.remove(id) else { continue };
+                let left = remaining.get_mut(&key).map(|n| {
+                    *n -= 1;
+                    *n
+                });
+                if left == Some(0) {
+                    remaining.remove(&key);
+                    self.regroup_dir(conn, mounts.get(&key.0).map(PathBuf::as_path), key.0, &key.1)?;
+                }
+            }
         }
         for h in handles {
             let _ = h.join();
         }
-        Ok(touched)
+        // Folders left incomplete (cancelled, or a worker died) still get their partial metadata.
+        if !p.cancelled() {
+            for (vid, dir) in remaining.into_keys() {
+                self.regroup_dir(conn, mounts.get(&vid).map(PathBuf::as_path), vid, &dir)?;
+            }
+        }
+        conn.execute(
+            "DELETE FROM asset WHERE id NOT IN (SELECT asset_id FROM file WHERE asset_id IS NOT NULL)",
+            [],
+        )?;
+        Ok(())
     }
 
     /// Full grouped metadata of one file for display: cached in the DB once read.
@@ -560,7 +583,14 @@ impl Library {
             } else {
                 prim.ex.duration_ms
             };
-            let thumb_key = format!("{}:{}:{}", prim.row.id, prim.size, prim.mtime);
+            // Orientation is part of the key: a thumbnail made before EXIF was read is redone if it turns out rotated.
+            let thumb_key = format!(
+                "{}:{}:{}:{}",
+                prim.row.id,
+                prim.size,
+                prim.mtime,
+                prim.ex.orientation.unwrap_or(1)
+            );
 
             let reuse = prim.asset_id.or_else(|| members.iter().find_map(|m| m.asset_id));
             let asset_id = match reuse {
@@ -694,16 +724,7 @@ impl Library {
                         proxy: j.proxy.as_deref(),
                         orientation: j.orientation,
                     };
-                    let r = if matches!(j.class, MediaClass::Audio | MediaClass::Other) {
-                        Err(anyhow::anyhow!("unsupported"))
-                    } else {
-                        thumbs::render(&src, thumbs::THUMB_EDGE, &out).map(|_| {
-                            out.strip_prefix(&self.cache_dir)
-                                .unwrap_or(&out)
-                                .to_string_lossy()
-                                .replace('\\', "/")
-                        })
-                    };
+                    let r = self.render_thumb(&src, &out);
                     p.inc(1);
                     (j.asset_id, r)
                 })
@@ -726,6 +747,79 @@ impl Library {
             tx.commit()?;
         }
         Ok(())
+    }
+
+    fn render_thumb(&self, src: &thumbs::Source, out: &Path) -> Result<String> {
+        if matches!(src.class, MediaClass::Audio | MediaClass::Other) {
+            bail!("unsupported");
+        }
+        thumbs::render(src, thumbs::THUMB_EDGE, out)?;
+        Ok(out
+            .strip_prefix(&self.cache_dir)
+            .unwrap_or(out)
+            .to_string_lossy()
+            .replace('\\', "/"))
+    }
+
+    /// Thumbnail for one asset, rendered now if the background pass has not reached it yet.
+    /// Returns None when there is no thumbnail (failed, unsupported, cloud-only or offline).
+    pub fn thumb_now(&self, asset_id: i64) -> Result<Option<PathBuf>> {
+        let conn = self.conn()?;
+        type Row = (String, Option<String>, i64, String, Option<i64>, Option<i64>, i64);
+        let row: Option<Row> = conn
+            .query_row(
+                "SELECT a.thumb_status, a.thumb_path, f.id, f.media_class, a.orientation,
+                        (SELECT px.id FROM file px WHERE px.asset_id = a.id AND px.role = 'proxy' AND px.state = 'present' LIMIT 1),
+                        f.cloud
+                 FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1",
+                [asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()?;
+        let Some((status, rel, fid, class, orientation, proxy, cloud)) = row else {
+            return Ok(None);
+        };
+        if let Some(rel) = rel.filter(|_| status == "ok") {
+            let p = self.cache_dir.join(rel);
+            if p.is_file() {
+                return Ok(Some(p));
+            }
+        }
+        // A stale thumbnail from before a change is still better than nothing while waiting.
+        let out = thumbs::cache_path(&self.cache_dir, "thumbs", asset_id);
+        if status != "pending" || cloud != 0 {
+            return Ok(out.is_file().then_some(out));
+        }
+        let Some(path) = self.file_path(&conn, fid)? else {
+            return Ok(out.is_file().then_some(out));
+        };
+        let proxy = match proxy {
+            Some(id) => self.file_path(&conn, id)?,
+            None => None,
+        };
+        let src = thumbs::Source {
+            path: &path,
+            class: MediaClass::parse(&class),
+            proxy: proxy.as_deref(),
+            orientation,
+        };
+        match self.render_thumb(&src, &out) {
+            Ok(rel) => {
+                conn.execute(
+                    "UPDATE asset SET thumb_status = 'ok', thumb_path = ?2 WHERE id = ?1 AND thumb_status = 'pending'",
+                    params![asset_id, rel],
+                )?;
+                Ok(Some(out))
+            }
+            Err(e) => {
+                tracing::debug!("thumbnail failed for asset {asset_id}: {e}");
+                conn.execute(
+                    "UPDATE asset SET thumb_status = 'failed' WHERE id = ?1 AND thumb_status = 'pending'",
+                    [asset_id],
+                )?;
+                Ok(None)
+            }
+        }
     }
 
     /// Large preview for formats the browser cannot show (HEIC, RAW, TIFF...). Cached.

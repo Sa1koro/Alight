@@ -7,6 +7,7 @@
   import FilterBar from '$lib/FilterBar.svelte';
   import { filter, filterQuery } from '$lib/filter.svelte';
   import { openViewer } from '$lib/viewer-state.svelte';
+  import { live } from '$lib/live.svelte';
 
   let el: HTMLDivElement;
   let count = $state(0);
@@ -172,6 +173,7 @@
 
   $effect(() => {
     const q = query;
+    live.tick; // new GPS points arrive while a scan is reading EXIF
     if (mapReady) loadPoints(q).catch(() => (loadingPts = false));
   });
 </script>

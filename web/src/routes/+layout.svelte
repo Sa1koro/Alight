@@ -5,6 +5,7 @@
   import { api, type Status } from '$lib/api';
   import Viewer from '$lib/Viewer.svelte';
   import { viewer } from '$lib/viewer-state.svelte';
+  import { live } from '$lib/live.svelte';
 
   let { children } = $props();
   let status = $state<Status | null>(null);
@@ -20,9 +21,19 @@
 
   onMount(() => {
     let alive = true;
+    let lastSig = '';
+    let lastBump = 0;
     const tick = async () => {
       try {
         status = await api.status();
+        // Refresh open pages at most every 8 s while indexing, and once when it finishes.
+        const c = status.counts;
+        const sig = `${c.assets}:${c.with_gps}:${c.files}:${status.progress.running}`;
+        if (lastSig && sig !== lastSig && (!status.progress.running || Date.now() - lastBump > 8000)) {
+          live.tick++;
+          lastBump = Date.now();
+          lastSig = sig;
+        } else if (!lastSig) lastSig = sig;
       } catch {}
       if (alive) setTimeout(tick, status?.progress.running ? 1000 : 5000);
     };

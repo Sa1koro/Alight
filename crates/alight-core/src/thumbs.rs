@@ -42,7 +42,12 @@ pub fn render(src: &Source, edge: u32, out: &Path) -> Result<(u32, u32)> {
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = out.with_extension("tmp");
+    // Unique temp name: the background pass and an on-demand request may render the same asset at once.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = out.with_extension(format!("{:?}.{nonce}.tmp", std::thread::current().id()).replace(['(', ')'], ""));
     {
         let mut buf = Vec::new();
         JpegEncoder::new_with_quality(&mut buf, 80).encode_image(&rgb)?;

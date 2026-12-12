@@ -24,7 +24,8 @@ pub struct RootRef<'a> {
 #[derive(Default, Debug)]
 pub struct ScanStats {
     pub seen: u64,
-    pub new_or_changed: u64,
+    pub new: u64,
+    pub changed: u64,
     pub missing: u64,
     /// (volume_id, dir_rel) of folders whose grouping must be recomputed.
     pub dirty_dirs: BTreeSet<(i64, String)>,
@@ -103,7 +104,7 @@ pub fn scan_root(conn: &mut Connection, root: &RootRef, progress: &Progress) -> 
                      state = 'present', meta_status = 'pending', seen_scan = 1, root_id = ?5, cloud = ?6 WHERE id = ?1",
                 )?
                 .execute(params![id, size, mtime, fid, root.root_id, cloud])?;
-                stats.new_or_changed += 1;
+                stats.changed += 1;
                 stats.dirty_dirs.insert((root.volume_id, dir_rel));
             }
             None => {
@@ -129,7 +130,7 @@ pub fn scan_root(conn: &mut Connection, root: &RootRef, progress: &Progress) -> 
                     fid,
                     cloud
                 ])?;
-                stats.new_or_changed += 1;
+                stats.new += 1;
                 stats.dirty_dirs.insert((root.volume_id, dir_rel));
             }
         }

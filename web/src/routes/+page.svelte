@@ -3,6 +3,8 @@
   import OpDialog from '$lib/OpDialog.svelte';
   import FilterBar from '$lib/FilterBar.svelte';
   import { filter, filterQuery, activeCount } from '$lib/filter.svelte';
+  import { live } from '$lib/live.svelte';
+  import { untrack } from 'svelte';
   import { justify } from '$lib/justify';
   import Tile from '$lib/Tile.svelte';
   import { openViewer } from '$lib/viewer-state.svelte';
@@ -17,6 +19,7 @@
   // Reload whenever the shared filter changes. The timeline itself never shows a folder scope.
   const query = $derived(filterQuery({ ...filter.f, dir: undefined }));
   let gen = 0;
+  let epoch = $state(0); // re-mounts month sections (and their observers) after a filter change
   $effect(() => {
     const q = query;
     const my = ++gen;
@@ -27,6 +30,7 @@
         if (my !== gen) return;
         loaded = {};
         months = m;
+        epoch++;
         error = '';
         ready = true;
       })
@@ -35,6 +39,30 @@
         ready = true;
       });
   });
+
+  // Library changed during a scan: refresh month counts and the months already on screen, in place.
+  let firstTick = true;
+  $effect(() => {
+    live.tick;
+    if (firstTick) {
+      firstTick = false;
+      return;
+    }
+    untrack(() => refreshInPlace());
+  });
+  async function refreshInPlace() {
+    const q = query;
+    const my = gen;
+    const m = await api.months(q);
+    if (my !== gen) return;
+    months = m;
+    for (const ym of Object.keys(loaded)) {
+      if (!m.some((x) => x.month === ym)) continue;
+      api.month(ym, q).then((items) => {
+        if (my === gen) loaded[ym] = items;
+      });
+    }
+  }
 
   const loading = new Set<string>();
   async function load(ym: string) {
@@ -161,7 +189,7 @@
         <p class="muted">到 <a href="/settings">素材文件夹</a> 添加硬盘上的文件夹并开始扫描。文件会留在原地，不会被复制或移动。</p>
       </div>
     {/if}
-    {#key months}
+    {#key epoch}
     {#each months as m (m.month)}
       <section id={'m-' + m.month} use:observe={m.month} style:min-height={loaded[m.month] ? null : estimate(m.count) + 'px'}>
         <h2>{monthTitle(m.month)} <span class="muted">{m.count}</span></h2>

@@ -229,7 +229,8 @@ fn timeline_row(r: &rusqlite::Row) -> rusqlite::Result<TimelineAsset> {
         w,
         h,
         duration_ms: r.get(7)?,
-        thumb: r.get::<_, String>(8)? == "ok",
+        // "pending" thumbnails are rendered on request, so the UI asks for them too.
+        thumb: matches!(r.get::<_, String>(8)?.as_str(), "ok" | "pending"),
         favorite: r.get::<_, i64>(9)? != 0,
         online: r.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
     })
@@ -535,15 +536,12 @@ fn jpeg_file(path: PathBuf) -> Response {
     }
 }
 
+/// Limits on-demand thumbnail rendering so a fast scroll cannot start hundreds of decodes at once.
+static THUMB_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+
 async fn asset_thumb(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Response> {
-    let path = blocking(move || {
-        let c = lib.conn()?;
-        let p: Option<Option<String>> = c
-            .query_row("SELECT thumb_path FROM asset WHERE id = ?1", [id], |r| r.get(0))
-            .optional()?;
-        Ok(p.flatten().map(|rel| lib.cache_dir.join(rel)))
-    })
-    .await?;
+    let _slot = THUMB_SLOTS.acquire().await?;
+    let path = blocking(move || lib.thumb_now(id)).await?;
     Ok(match path {
         Some(p) => jpeg_file(p),
         None => StatusCode::NOT_FOUND.into_response(),
