@@ -5,6 +5,7 @@
 //! Moving or "deleting" (quarantining) media files happens only in `ops`, through a
 //! planned, journaled, undoable operation.
 
+pub mod ai;
 pub mod dates;
 pub mod db;
 pub mod dedupe;

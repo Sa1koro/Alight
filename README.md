@@ -18,6 +18,10 @@ Windows 原生的媒体素材库：**就地索引**多块 NTFS 硬盘上的照�
 
 **还没有任何写磁盘的功能。** 清理和移动会在阶段 1 通过「计划 → 确认 → 带日志执行 → 可撤销」实现。
 
+## AI 素材包、MCP 与 Obsidian
+
+选中照片加上自己的说明，交给 AI 写多平台文案、回忆录片段或用户画像；通过 MCP 开放给 Claude 等 AI 应用；导出到 Obsidian。默认关闭，隐私可控。见 [docs/ai.md](docs/ai.md)。
+
 ## 在 Windows 上运行
 
 从 GitHub Actions 的 `Alight-windows` 构建产物下载，解压后看里面的 `README.txt`。
