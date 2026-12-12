@@ -138,3 +138,106 @@ fn changed_files_are_skipped_and_outside_targets_refused() {
     let outside = tempfile::tempdir().unwrap();
     assert!(f.lib.plan_move(&[asset], outside.path(), None).is_err());
 }
+
+#[test]
+fn explorer_move_keeps_tags() {
+    let t = tempfile::tempdir().unwrap();
+    let media = t.path().join("media");
+    std::fs::create_dir_all(media.join("a")).unwrap();
+    std::fs::create_dir_all(media.join("b")).unwrap();
+    std::fs::write(media.join("a/x.jpg"), b"not really a jpeg").unwrap();
+    let lib = alight_core::Library::open(&t.path().join("lib")).unwrap();
+    lib.add_root(&media).unwrap();
+    run(&lib);
+    let c = lib.conn().unwrap();
+    let asset: i64 = c.query_row("SELECT asset_id FROM file", [], |r| r.get(0)).unwrap();
+    lib.tag_assets(&[asset], &["keep".into()], &[], "manual").unwrap();
+
+    std::fs::rename(media.join("a/x.jpg"), media.join("b/y.jpg")).unwrap();
+    run(&lib);
+    let (n, rel, state): (i64, String, String) = c
+        .query_row("SELECT COUNT(*), MAX(rel_path), MAX(state) FROM file", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(n, 1);
+    assert!(rel.ends_with("b/y.jpg"), "{rel}");
+    assert_eq!(state, "present");
+    let tagged: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM asset_tag x JOIN file f ON f.asset_id = x.asset_id WHERE f.state = 'present'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tagged, 1);
+}
+
+fn run(lib: &Library) {
+    assert!(lib.progress.try_start());
+    lib.run_pipeline().unwrap();
+    lib.progress.finish();
+}
+
+#[test]
+fn cross_drive_move_copies_verifies_sets_aside_and_undoes() {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    if std::fs::metadata(other.path()).unwrap().dev() == std::fs::metadata(t.path()).unwrap().dev() {
+        return; // no second filesystem available
+    }
+    let a = t.path().join("a");
+    let b = other.path().join("b");
+    png(&a.join("trip/p.png"), [1, 2, 3]);
+    std::fs::write(a.join("trip/p.png.json"), br#"{"title":"p"}"#).unwrap();
+    std::fs::create_dir_all(b.join("sorted")).unwrap();
+    let lib = Library::open(&t.path().join("lib")).unwrap();
+    lib.add_root(&a).unwrap();
+    lib.add_root(&b).unwrap();
+    run(&lib);
+    let f = file_id(&lib, "trip/p.png");
+    let asset = asset_of(&lib, f);
+    lib.tag_assets(&[asset], &["keep".into()], &[], "manual").unwrap();
+
+    let plan = lib.plan_move(&[asset], &b.join("sorted"), None).unwrap();
+    assert_eq!(plan.items.len(), 2, "{:?}", plan.problems);
+    assert!(plan.items.iter().all(|i| i.action == "copy"));
+    let done = lib.execute_op(plan.id).unwrap();
+    assert_eq!(done.status, "done", "{:?}", done.items);
+    assert!(b.join("sorted/p.png").is_file() && b.join("sorted/p.png.json").is_file());
+    assert!(!a.join("trip/p.png").exists());
+    let aside = a.join(format!(".alight-quarantine/{}/trip/p.png", plan.id));
+    assert!(aside.is_file(), "original must be set aside, not deleted");
+    assert!(a
+        .join(format!(".alight-quarantine/{}/manifest.json", plan.id))
+        .is_file());
+    let c = lib.conn().unwrap();
+    let (rel, asset_now): (String, i64) = c
+        .query_row("SELECT rel_path, asset_id FROM file WHERE id = ?1", [f], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert!(rel.ends_with("sorted/p.png"), "{rel}");
+    assert_eq!(asset_now, asset, "asset (and its tags) must survive the move");
+
+    let undo = lib.undo_op(plan.id).unwrap();
+    assert_eq!(undo.status, "done", "{:?}", undo.items);
+    assert!(a.join("trip/p.png").is_file() && a.join("trip/p.png.json").is_file());
+    assert!(!b.join("sorted/p.png").exists());
+    assert!(b.join(format!(".alight-quarantine/{}/sorted/p.png", undo.id)).is_file());
+    let rel: String = c
+        .query_row("SELECT rel_path FROM file WHERE id = ?1", [f], |r| r.get(0))
+        .unwrap();
+    assert!(rel.ends_with("trip/p.png"), "{rel}");
+    let tags: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM asset_tag WHERE asset_id = ?1",
+            [asset_of(&lib, f)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tags, 1);
+}

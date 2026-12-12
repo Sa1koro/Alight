@@ -26,6 +26,8 @@ pub struct ScanStats {
     pub seen: u64,
     pub new: u64,
     pub changed: u64,
+    /// Files moved or renamed outside Alight, recognised by file ID, size and time.
+    pub moved: u64,
     pub missing: u64,
     /// (volume_id, dir_rel) of folders whose grouping must be recomputed.
     pub dirty_dirs: BTreeSet<(i64, String)>,
@@ -46,6 +48,7 @@ pub fn scan_root(conn: &mut Connection, root: &RootRef, progress: &Progress) -> 
         .into_iter()
         .filter_entry(|e| !skip_name(&e.file_name().to_string_lossy()));
 
+    let mut new_rows: Vec<i64> = Vec::new();
     let mut tx = conn.transaction()?;
     let mut in_tx = 0u32;
     for entry in walker {
@@ -130,6 +133,7 @@ pub fn scan_root(conn: &mut Connection, root: &RootRef, progress: &Progress) -> 
                     fid,
                     cloud
                 ])?;
+                new_rows.push(tx.last_insert_rowid());
                 stats.new += 1;
                 stats.dirty_dirs.insert((root.volume_id, dir_rel));
             }
@@ -146,6 +150,53 @@ pub fn scan_root(conn: &mut Connection, root: &RootRef, progress: &Progress) -> 
     if progress.cancelled() {
         return Ok(stats);
     }
+    // A "new" file whose NTFS file ID, size and modification time match a file that vanished
+    // (from this folder, or earlier from anywhere on the volume) was moved or renamed in Explorer:
+    // keep the old row so tags, albums and notes stay with it.
+    let candidates: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM file WHERE volume_id = ?1 AND file_id IS NOT NULL
+           AND (state = 'missing' OR (root_id = ?2 AND seen_scan = 0 AND state = 'present'))",
+        params![root.volume_id, root.root_id],
+        |r| r.get(0),
+    )?;
+    if candidates > 0 && !new_rows.is_empty() {
+        let tx = conn.transaction()?;
+        for new_id in &new_rows {
+            let new: Option<(Option<String>, i64, String, String, String, String, String, String, String)> = tx
+                .prepare_cached(
+                    "SELECT file_id, size, mtime, rel_path, dir_rel, name, stem_lower, ext, media_class FROM file WHERE id = ?1",
+                )?
+                .query_row([new_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+                })
+                .optional()?;
+            let Some((Some(fid), size, mtime, rel, dir, name, stem, ext, class)) = new else {
+                continue;
+            };
+            let old: Option<(i64, String)> = tx
+                .prepare_cached(
+                    "SELECT id, dir_rel FROM file WHERE volume_id = ?1 AND file_id = ?2 AND size = ?3 AND mtime = ?4
+                       AND id != ?5 AND (state = 'missing' OR (root_id = ?6 AND seen_scan = 0 AND state = 'present'))
+                     LIMIT 1",
+                )?
+                .query_row(params![root.volume_id, fid, size, mtime, new_id, root.root_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            let Some((old_id, old_dir)) = old else { continue };
+            tx.execute("DELETE FROM file WHERE id = ?1", [new_id])?;
+            tx.execute(
+                "UPDATE file SET rel_path = ?2, dir_rel = ?3, name = ?4, stem_lower = ?5, ext = ?6, media_class = ?7,
+                   root_id = ?8, state = 'present', seen_scan = 1 WHERE id = ?1",
+                params![old_id, rel, dir, name, stem, ext, class, root.root_id],
+            )?;
+            stats.dirty_dirs.insert((root.volume_id, old_dir));
+            stats.new -= 1;
+            stats.moved += 1;
+        }
+        tx.commit()?;
+    }
+
     // Files that vanished from an online root are marked missing (never deleted from the DB here).
     let gone: Vec<(i64, String)> = {
         let mut st =
