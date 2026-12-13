@@ -114,12 +114,17 @@
       if (alive) plan = { ...v, problems };
     };
     // Progress is read from the operation list (a few numbers) rather than the whole journal:
-    // one batch can hold tens of thousands of files. One request at a time.
+    // one batch can hold tens of thousands of files. One request at a time, and never so often
+    // that asking takes a real share of the server's time.
     let over = false;
     (async () => {
-      while (alive && !over) {
-        await sleep(1000);
+      let pause = 1000;
+      for (;;) {
+        await sleep(pause);
+        if (over || !alive) break;
+        const t0 = performance.now();
         const me = await ops.list().then((l) => l.find((o) => o.id === id), () => undefined);
+        pause = Math.max(1000, (performance.now() - t0) * 5);
         if (me && !over) finished = Math.min(total, me.done + me.failed);
       }
     })();
