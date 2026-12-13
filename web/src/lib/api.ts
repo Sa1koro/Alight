@@ -23,6 +23,10 @@ export type FileInfo = {
   state: string;
   volume_label: string | null;
   online: boolean;
+  cloud?: boolean;
+  volume_id?: number;
+  /** Path relative to the volume mount, with '/'. */
+  rel_path?: string;
   metadata: Record<string, unknown> | null;
 };
 export type AssetDetail = {
@@ -86,7 +90,52 @@ export const api = {
   scan: () => req<{ started: boolean }>('/api/scan', { method: 'POST' }),
   cancel: () => req('/api/scan/cancel', { method: 'POST' }),
   duplicates: (offset = 0) => req<any>(`/api/duplicates?offset=${offset}&limit=100`),
-  mapPoints: (q = '') => req<[number, number, number][]>(`/api/map/points?${q}`)
+  mapPoints: (q = '') => req<[number, number, number][]>(`/api/map/points?${q}`),
+  importEagle: (path: string, dry_run: boolean) =>
+    req<EagleReport>('/api/import/eagle', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path, dry_run })
+    })
+};
+
+export type EagleReport = {
+  library: string;
+  items: number;
+  matched: number;
+  unmatched: number;
+  tags_applied: number;
+  albums_applied: number;
+  notes_applied: number;
+  ratings_applied: number;
+  dry_run: boolean;
+  unmatched_examples: string[];
+};
+
+export type Tag = { id: number; name: string; color: string | null; count: number };
+export type Album = { id: number; name: string; count: number; cover: number | null };
+
+const send = <T>(method: string, url: string, body?: unknown) =>
+  req<T>(url, {
+    method,
+    headers: { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+
+/** Library-only organisation (tags, albums, favourites): stored in the database, never on media disks. */
+export const org = {
+  tags: () => req<Tag[]>('/api/tags'),
+  createTag: (name: string, color?: string) => send<{ id: number }>('POST', '/api/tags', { name, color }),
+  updateTag: (id: number, patch: { name?: string; color?: string }) => send<{ id: number }>('PATCH', `/api/tags/${id}`, patch),
+  deleteTag: (id: number) => send('DELETE', `/api/tags/${id}`),
+  tagAssets: (asset_ids: number[], add: string[], remove: number[] = []) => send('POST', '/api/assets/tags', { asset_ids, add, remove }),
+  update: (asset_ids: number[], patch: { favorite?: boolean; rating?: number; notes?: string; hidden?: boolean }) =>
+    send('POST', '/api/assets/update', { asset_ids, ...patch }),
+  albums: () => req<Album[]>('/api/albums'),
+  createAlbum: (name: string) => send<{ id: number }>('POST', '/api/albums', { name }),
+  renameAlbum: (id: number, name: string) => send('PATCH', `/api/albums/${id}`, { name }),
+  deleteAlbum: (id: number) => send('DELETE', `/api/albums/${id}`),
+  albumAssets: (id: number, add: number[], remove: number[] = []) => send('POST', `/api/albums/${id}/assets`, { add, remove })
 };
 
 export const thumbUrl = (id: number) => `/api/assets/${id}/thumb`;
@@ -133,6 +182,8 @@ export const kindLabel: Record<string, string> = {
 
 export type OpItem = {
   seq: number;
+  /** rename (same drive) | copy (to another drive; original set aside) | uncopy (undo of copy) */
+  action?: string;
   file_id: number | null;
   src: string;
   dst: string;
@@ -186,6 +237,7 @@ export const opStatusLabel: Record<string, string> = {
   undone: '已撤销',
   discarded: '已取消'
 };
+export const actionLabel: Record<string, string> = { rename: '移动', copy: '复制到另一块硬盘', uncopy: '撤销复制' };
 export const itemStatusLabel: Record<string, string> = {
   planned: '待执行',
   in_progress: '执行中',

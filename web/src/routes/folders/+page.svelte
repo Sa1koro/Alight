@@ -1,42 +1,61 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { goto } from '$app/navigation';
-  import { api, thumbUrl, type Folder, type TimelineAsset } from '$lib/api';
-  import { justify } from '$lib/justify';
-  import Tile from '$lib/Tile.svelte';
-  import FilterBar from '$lib/FilterBar.svelte';
+  import { api, thumbUrl, type Folder } from '$lib/api';
   import { filter, filterQuery } from '$lib/filter.svelte';
   import { openViewer } from '$lib/viewer-state.svelte';
+  import { chrome } from '$lib/chrome.svelte';
+  import { ui } from '$lib/ui.svelte';
+  import { live } from '$lib/live.svelte';
+  import { Selection } from '$lib/selection.svelte';
+  import Gallery from '$lib/Gallery.svelte';
+  import SelectionBar from '$lib/SelectionBar.svelte';
+  import AssetMenu from '$lib/AssetMenu.svelte';
+  import ActiveFilters from '$lib/ActiveFilters.svelte';
+  import type { Section } from '$lib/gallery-layout';
+  import FolderIcon from '@lucide/svelte/icons/folder';
+  import HardDrive from '@lucide/svelte/icons/hard-drive';
+  import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import { untrack } from 'svelte';
 
-  const ROW_H = 170;
-  const PAGE = 300;
+  const PAGE = 400;
 
   const vol = $derived(page.url.searchParams.get('vol'));
   const dir = $derived(page.url.searchParams.get('dir') ?? '');
-  const scope = $derived(vol ? { dir: `${vol}:${dir}` } : {});
+  $effect(() => {
+    chrome.filterScope = vol ? { dir: `${vol}:${dir}` } : {};
+    return () => (chrome.filterScope = {});
+  });
 
   let roots = $state<Folder[]>([]);
   let children = $state<Folder[]>([]);
   let here = $state(0);
-  let items = $state<TimelineAsset[]>([]);
   let total = $state(0);
+  let sections = $state.raw<Section[]>([]);
   let order = $state<'name' | 'taken'>('name');
   let sub = $state(false);
-  let width = $state(1000);
   let error = $state('');
-  let busy = $state(false);
+  let ready = $state(false);
+  const selection = new Selection();
+  let sheet = $state<'tags' | 'album' | 'move' | 'more' | null>(null);
+  let menu = $state<{ id: number; x: number; y: number } | null>(null);
+  let bar: SelectionBar | undefined = $state();
+  let scroller = $state<HTMLDivElement>();
 
   const baseQuery = $derived(filterQuery({ ...filter.f, dir: undefined }));
+  const listQuery = (offset: number) =>
+    filterQuery(filter.f, { dir: `${vol}:${dir}`, sub: sub ? '1' : '0', order, limit: String(PAGE), offset: String(offset) });
 
   let gen = 0;
   $effect(() => {
     const q = baseQuery;
     const v = vol;
     const d = dir;
-    const o = order;
-    const s = sub;
+    order;
+    sub;
+    live.tick;
     const my = ++gen;
     error = '';
+    untrack(() => selection.clear());
     (async () => {
       try {
         const top = await api.folders(q);
@@ -45,47 +64,43 @@
         if (!v) {
           children = top.children;
           here = 0;
-          items = [];
           total = 0;
+          sections = [];
+          ready = true;
           return;
         }
         const res = await api.folders(filterQuery({ ...filter.f, dir: undefined }, { vol: v, dir: d }));
         if (my !== gen) return;
         children = res.children;
         here = res.here;
-        const list = await api.list(
-          filterQuery(filter.f, { dir: `${v}:${d}`, sub: s ? '1' : '0', order: o, limit: String(PAGE), offset: '0' })
-        );
+        const first = await api.list(untrack(() => listQuery(0)));
         if (my !== gen) return;
-        items = list.items;
-        total = list.total;
+        total = first.total;
+        const n = Math.ceil(first.total / PAGE);
+        sections = Array.from({ length: n }, (_, i) => ({
+          key: `p${i}`,
+          count: Math.min(PAGE, first.total - i * PAGE),
+          items: i === 0 ? first.items : null
+        }));
+        if (scroller) scroller.scrollTop = 0;
+        ready = true;
       } catch (e) {
         if (my === gen) error = String(e);
       }
     })();
   });
 
-  async function more() {
-    busy = true;
+  const loading = new Set<number>();
+  async function need(si: number) {
+    if (loading.has(si) || sections[si]?.items) return;
+    loading.add(si);
+    const my = gen;
     try {
-      const list = await api.list(
-        filterQuery(filter.f, {
-          dir: `${vol}:${dir}`,
-          sub: sub ? '1' : '0',
-          order,
-          limit: String(PAGE),
-          offset: String(items.length)
-        })
-      );
-      items = [...items, ...list.items];
-    } catch (e) {
-      error = String(e);
+      const res = await api.list(listQuery(si * PAGE));
+      if (my === gen) sections = sections.with(si, { ...sections[si], items: res.items });
+    } finally {
+      loading.delete(si);
     }
-    busy = false;
-  }
-
-  function open(f: Folder) {
-    goto(`/folders?vol=${f.vol}&dir=${encodeURIComponent(f.dir)}`);
   }
 
   // Breadcrumb: library root, then each folder below it.
@@ -94,98 +109,113 @@
     const root = roots
       .filter((r) => String(r.vol) === vol && (r.dir === '' || dir === r.dir || dir.startsWith(r.dir + '/')))
       .sort((a, b) => b.dir.length - a.dir.length)[0];
-    const out: { name: string; vol: string; dir: string }[] = [];
+    const out: { name: string; href: string }[] = [];
     let base = '';
     if (root) {
-      out.push({ name: root.name, vol, dir: root.dir });
+      out.push({ name: root.name, href: `/folders?vol=${vol}&dir=${encodeURIComponent(root.dir)}` });
       base = root.dir;
     }
     const rest = base ? dir.slice(base.length).replace(/^\//, '') : dir;
     let acc = base;
     for (const part of rest.split('/').filter(Boolean)) {
       acc = acc ? `${acc}/${part}` : part;
-      out.push({ name: part, vol, dir: acc });
+      out.push({ name: part, href: `/folders?vol=${vol}&dir=${encodeURIComponent(acc)}` });
     }
     return out;
   });
-
-  const ids = $derived(items.map((a) => a.id));
+  const href = (f: Folder) => `/folders?vol=${f.vol}&dir=${encodeURIComponent(f.dir)}`;
+  const allIds = $derived(sections.flatMap((s) => (s.items ?? []).map((a) => a.id)));
+  function reload() {
+    live.tick++;
+  }
 </script>
 
-<div class="page" bind:clientWidth={width}>
-  <div class="head">
-    <nav class="crumbs">
-      <a href="/folders">全部素材文件夹</a>
-      {#each crumbs as c, i}
-        <span class="sep">›</span>
-        {#if i === crumbs.length - 1}<b>{c.name}</b>{:else}<a href={`/folders?vol=${c.vol}&dir=${encodeURIComponent(c.dir)}`}>{c.name}</a>{/if}
-      {/each}
-    </nav>
-    <FilterBar {scope} />
-  </div>
-
-  {#if error}<p class="bad">{error}</p>{/if}
-
-  {#if !vol && roots.length === 0}
-    <p class="muted">还没有添加素材文件夹。到 <a href="/settings">素材文件夹</a> 设置页添加。</p>
-  {/if}
-
-  {#if children.length}
-    <div class="folders">
-      {#each children as f (f.dir + f.vol)}
-        <button class="folder" onclick={() => open(f)} disabled={f.count === 0}>
-          <div class="cover">
-            {#if f.cover}<img src={thumbUrl(f.cover)} alt="" loading="lazy" />{:else}<span>📁</span>{/if}
-          </div>
-          <div class="fname" title={f.name}>{f.name}</div>
-          <div class="muted small">{f.count.toLocaleString()} 项{#if f.online === false} · 离线{/if}</div>
-        </button>
-      {/each}
-    </div>
-  {/if}
-
-  {#if vol}
-    <div class="listhead">
-      <span class="muted">
-        {#if sub}这里和子文件夹里共 {total.toLocaleString()} 项{:else}这个文件夹里有 {here.toLocaleString()} 项{/if}
-      </span>
-      <span class="grow"></span>
-      <label class="small"><input type="checkbox" bind:checked={sub} /> 包含子文件夹</label>
-      <select bind:value={order}>
-        <option value="name">按文件名</option>
-        <option value="taken">按拍摄时间</option>
-      </select>
-    </div>
-    {#each justify(items, width - 8, ROW_H) as row}
-      <div class="row">
-        {#each row as t (t.a.id)}
-          <Tile tile={t} onopen={(id) => openViewer(id, ids)} />
+<Gallery
+  {sections}
+  groupByDay={false}
+  sectionHeader={false}
+  {selection}
+  onneed={need}
+  onopen={(id, o) => openViewer(id, o)}
+  oncontext={(id, x, y) => (menu = { id, x, y })}
+  bind:scroller
+>
+  {#snippet header()}
+    <div class="head">
+      <nav class="crumbs">
+        <a href="/folders" class:cur={!vol}><HardDrive size={15} />素材文件夹</a>
+        {#each crumbs as c, i}
+          <ChevronRight size={14} class="sep" />
+          <a href={c.href} class:cur={i === crumbs.length - 1}>{c.name}</a>
         {/each}
-      </div>
-    {/each}
-    {#if items.length < total}
-      <button class="more" disabled={busy} onclick={more}>再显示 {Math.min(PAGE, total - items.length)} 项</button>
-    {/if}
-  {/if}
-</div>
+      </nav>
+      <ActiveFilters />
+      {#if error}<p class="bad">{error}</p>{/if}
+      {#if ready && !vol && roots.length === 0}
+        <p class="muted">还没有添加素材文件夹。到 <a class="link" href="/settings">素材与设置</a> 添加。</p>
+      {/if}
+
+      {#if children.length}
+        <div class="folders">
+          {#each children as f (f.vol + ':' + f.dir)}
+            <a class="folder" href={href(f)} class:empty={f.count === 0}>
+              <div class="cover">
+                {#if f.cover}<img src={thumbUrl(f.cover)} alt="" loading="lazy" />{:else}<FolderIcon size={30} strokeWidth={1.4} />{/if}
+              </div>
+              <div class="meta">
+                <div class="fname" title={f.name}>{f.name}</div>
+                <div class="muted small tnum">{f.count.toLocaleString()} 项{#if f.online === false} · 离线{/if}</div>
+              </div>
+            </a>
+          {/each}
+        </div>
+      {/if}
+
+      {#if vol}
+        <div class="listhead">
+          <span class="muted small tnum">
+            {#if sub}这里和子文件夹里共 {total.toLocaleString()} 项{:else}这个文件夹里有 {here.toLocaleString()} 项{/if}
+          </span>
+          <span class="grow"></span>
+          <label class="toggle"><input type="checkbox" bind:checked={sub} /> 含子文件夹</label>
+          <div class="seg">
+            <button class:on={order === 'taken'} onclick={() => (order = 'taken')}>按时间</button>
+            <button class:on={order === 'name'} onclick={() => (order = 'name')}>按文件名</button>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {/snippet}
+  {#snippet footer()}<div style:height="var(--bottom-safe)"></div>{/snippet}
+</Gallery>
+
+<SelectionBar bind:this={bar} bind:sheet {selection} all={allIds} onchanged={reload} />
+{#if menu}
+  <AssetMenu {menu} {selection} onopen={(id) => openViewer(id, allIds)} onsheet={(s) => (sheet = s)} onfavorite={(on) => bar?.favorite(on)} onclose={() => (menu = null)} />
+{/if}
 
 <style>
-  .page { padding: 8px 16px 64px; }
-  .head { position: sticky; top: 0; z-index: 3; background: var(--bg); margin: 0 -16px; padding: 8px 16px 0;
-    border-bottom: 1px solid var(--line); }
-  .crumbs { font-size: 14px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  .crumbs a { color: var(--accent); }
-  .sep { color: var(--muted); }
-  .folders { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin: 16px 0; }
-  .folder { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px; text-align: left; }
-  .folder:hover:not(:disabled) { border-color: var(--accent); }
-  .cover { aspect-ratio: 4 / 3; border-radius: 4px; overflow: hidden; background: var(--panel-2); display: grid; place-items: center; font-size: 32px; }
-  .cover img { width: 100%; height: 100%; object-fit: cover; }
-  .fname { margin-top: 6px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .small { font-size: 12px; }
-  .listhead { display: flex; gap: 12px; align-items: center; margin: 16px 0 8px; }
-  .grow { flex: 1; }
-  .row { display: flex; gap: 4px; margin-bottom: 4px; }
-  .more { margin: 16px auto; display: block; }
-  .bad { color: var(--bad); }
+  .head { padding: 14px 20px 6px; }
+  :global(.compact) .head { padding: 8px 12px 4px; }
+  .crumbs { display: flex; align-items: center; gap: 4px; overflow-x: auto; white-space: nowrap; scrollbar-width: none; padding-bottom: 10px; font-size: 14px; }
+  .crumbs::-webkit-scrollbar { display: none; }
+  .crumbs a { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); padding: 4px 8px; border-radius: 8px; }
+  .crumbs a:hover { background: var(--panel); color: var(--text); }
+  .crumbs a.cur { color: var(--text); font-weight: 600; }
+  .crumbs :global(.sep) { color: var(--faint); flex: none; }
+  .folders { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 14px; margin: 6px 0 18px; }
+  :global(.compact) .folders { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+  .folder { display: flex; flex-direction: column; gap: 8px; border-radius: 14px; padding: 6px; transition: background .15s; }
+  .folder:hover { background: var(--panel); }
+  .folder.empty { opacity: .5; }
+  .cover { aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: var(--panel-2); display: grid; place-items: center; color: var(--faint); }
+  .cover img { width: 100%; height: 100%; object-fit: cover; transition: transform .3s var(--ease); }
+  .folder:hover .cover img { transform: scale(1.04); }
+  .meta { padding: 0 4px; }
+  .fname { font-size: 13.5px; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .listhead { display: flex; gap: 12px; align-items: center; margin: 4px 0 12px; flex-wrap: wrap; }
+  .toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; }
+  .seg { display: inline-flex; background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; padding: 3px; gap: 2px; }
+  .seg button { border: 0; background: transparent; padding: 4px 12px; border-radius: 7px; font-size: 13px; color: var(--muted); }
+  .seg button.on { background: var(--panel-3); color: var(--text); }
 </style>

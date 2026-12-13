@@ -2,11 +2,16 @@
   import { onMount } from 'svelte';
   import { api, ops, fmtBytes, opKindLabel, opStatusLabel, type OpSummary, type OpView, type Status } from '$lib/api';
   import OpDialog from '$lib/OpDialog.svelte';
+  import FolderInput from '@lucide/svelte/icons/folder-input';
+  import ShieldAlert from '@lucide/svelte/icons/shield-alert';
+  import Undo2 from '@lucide/svelte/icons/undo-2';
+  import ChevronRight from '@lucide/svelte/icons/chevron-right';
 
   let list = $state<OpSummary[]>([]);
   let status = $state<Status | null>(null);
   let error = $state('');
   let open = $state<OpView | null>(null);
+  let ready = $state(false);
 
   async function refresh() {
     try {
@@ -15,6 +20,7 @@
     } catch (e) {
       error = String(e);
     }
+    ready = true;
   }
   onMount(refresh);
 
@@ -25,42 +31,41 @@
       error = String(e);
     }
   }
-  const fmtTime = (s: string | null) => (s ? new Date(s).toLocaleString('zh-CN') : '');
+  const fmtTime = (s: string | null) => (s ? new Date(s).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }) : '');
+  const icon = (k: string) => (k === 'quarantine' ? ShieldAlert : k === 'undo' ? Undo2 : FolderInput);
+  const tone = (s: string) => (s === 'done' ? 'good' : s === 'failed' ? 'bad' : s === 'partial' || s === 'planned' || s === 'running' ? 'warn' : 'muted');
 </script>
 
-<div class="page">
-  <h1>操作记录</h1>
-  <p class="muted">
+<div class="page-pad">
+  <h1 class="page-title">操作记录</h1>
+  <p class="muted lead">
     所有对硬盘的改动都会先列出计划、经你确认后再执行，并逐个文件记账，可以撤销。
-    {#if status}
-      隔离区里现在有 <b>{status.counts.quarantined_files ?? 0}</b> 个文件，共 {fmtBytes(status.counts.quarantined_bytes ?? 0)}。
-    {/if}
+    {#if status}隔离区里现在有 <b>{(status.counts.quarantined_files ?? 0).toLocaleString()}</b> 个文件，共 {fmtBytes(status.counts.quarantined_bytes ?? 0)}。{/if}
   </p>
   {#if error}<p class="bad">{error}</p>{/if}
-  {#if list.length === 0}
+  {#if ready && list.length === 0}
     <p class="muted">还没有任何操作。</p>
-  {:else}
-    <table>
-      <thead>
-        <tr><th>#</th><th>类型</th><th>说明</th><th>状态</th><th>文件</th><th>失败</th><th>大小</th><th>时间</th><th></th></tr>
-      </thead>
-      <tbody>
-        {#each list as o (o.id)}
-          <tr>
-            <td>{o.id}</td>
-            <td>{opKindLabel[o.kind] ?? o.kind}{#if o.undo_of} #{o.undo_of}{/if}</td>
-            <td class="note">{o.note ?? ''}</td>
-            <td>{opStatusLabel[o.status] ?? o.status}</td>
-            <td>{o.done} / {o.files}</td>
-            <td class:bad={o.failed > 0}>{o.failed || ''}</td>
-            <td>{fmtBytes(o.bytes)}</td>
-            <td class="muted">{fmtTime(o.finished_at ?? o.created_at)}</td>
-            <td><button onclick={() => show(o.id)}>详情</button></td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
   {/if}
+  <div class="list">
+    {#each list as o (o.id)}
+      {@const I = icon(o.kind)}
+      <button class="op card" onclick={() => show(o.id)}>
+        <span class="ic"><I size={18} /></span>
+        <div class="main">
+          <div class="t">
+            <b>{opKindLabel[o.kind] ?? o.kind}{#if o.undo_of} #{o.undo_of}{/if}</b>
+            <span class="st {tone(o.status)}">{opStatusLabel[o.status] ?? o.status}</span>
+          </div>
+          {#if o.note}<div class="note">{o.note}</div>{/if}
+          <div class="muted small tnum">
+            #{o.id} · {fmtTime(o.finished_at ?? o.created_at)} · {o.done.toLocaleString()} / {o.files.toLocaleString()} 个文件 · {fmtBytes(o.bytes)}
+            {#if o.failed}<span class="bad"> · 失败 {o.failed}</span>{/if}
+          </div>
+        </div>
+        <ChevronRight size={18} class="chev" />
+      </button>
+    {/each}
+  </div>
 </div>
 
 {#if open}
@@ -68,10 +73,15 @@
 {/if}
 
 <style>
-  .page { padding: 16px 24px 64px; max-width: 1100px; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-  th { color: var(--muted); font-weight: 500; }
-  .note { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .bad { color: var(--bad); }
+  .lead { max-width: 760px; line-height: 1.7; }
+  .list { display: flex; flex-direction: column; gap: 8px; max-width: 900px; margin-top: 18px; }
+  .op { justify-content: flex-start; align-items: center; gap: 14px; padding: 14px 16px; text-align: left; border-radius: var(--radius); }
+  .op:hover:not(:disabled) { background: var(--panel-2); }
+  .ic { width: 38px; height: 38px; border-radius: 10px; background: var(--panel-2); display: grid; place-items: center; color: var(--muted); flex: none; }
+  .main { flex: 1; min-width: 0; white-space: normal; }
+  .t { display: flex; align-items: center; gap: 8px; }
+  .note { margin: 2px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .st { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: var(--panel-2); font-weight: 600; }
+  .st.good { color: var(--good); } .st.bad { color: var(--bad); } .st.warn { color: var(--warn); } .st.muted { color: var(--muted); }
+  .op :global(.chev) { color: var(--faint); flex: none; }
 </style>

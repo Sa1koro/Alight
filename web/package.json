@@ -19,6 +19,7 @@
     "vite": "^7.0.0"
   },
   "dependencies": {
+    "@lucide/svelte": "^1.91.0",
     "maplibre-gl": "^5.0.0"
   },
   "pnpm": {
