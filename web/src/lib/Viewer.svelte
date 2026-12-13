@@ -454,7 +454,8 @@
         const st = await api.streamStatus(f.stream_url, { start: true });
         if (st.state === 'direct') next = 2;
       } catch {}
-      if (viewer.id !== cur) return;
+      // Another photo by now, or a second error event already moved this one on.
+      if (viewer.id !== cur || level !== 0) return;
     }
     vid = { ...vid, level: next, status: null, ready: false };
   }

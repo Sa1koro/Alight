@@ -3,7 +3,7 @@
   // The server plans first (nothing is touched), every file is listed here, and the deletion
   // only runs after the user ticks the confirmation and presses the red button.
   import { onDestroy, onMount } from 'svelte';
-  import { ops, fmtBytes, itemStatusLabel, type OpView } from './api';
+  import { ApiError, ops, fmtBytes, itemStatusLabel, type OpView } from './api';
   import Sheet from './Sheet.svelte';
   import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
@@ -18,7 +18,8 @@
     onclose: (changed: boolean) => void;
   } = $props();
 
-  let phase = $state<'planning' | 'review' | 'running' | 'done'>('planning');
+  /** `lost`: the server stopped answering during the run, so how far it got is not known. */
+  let phase = $state<'planning' | 'review' | 'running' | 'done' | 'lost'>('planning');
   let plan = $state<OpView | null>(null);
   let error = $state('');
   /** Also delete files for which no other copy could be confirmed (off unless the user asks). */
@@ -26,13 +27,24 @@
   let understood = $state(false);
   let understoodLast = $state(false);
   let shown = $state(300);
+  /** Files dealt with so far while running. */
+  let finished = $state(0);
+  /** The connection broke during the run; progress is read back from the journal and the dialog may be closed. */
+  let detached = $state(false);
   let changed = false;
   let gen = 0;
   let alive = true;
 
-  const discard = (p: OpView | null) => {
-    if (p?.status === 'planned') ops.discard(p.id).catch(() => {});
-  };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  /** A plan that nobody is looking at must not stay in the journal. Sent once per plan. */
+  const dropped = new Set<number>();
+  function discard(p: OpView | null, unloading = false) {
+    if (p?.status !== 'planned' || dropped.has(p.id)) return;
+    dropped.add(p.id);
+    if (unloading) ops.discardOnUnload(p.id);
+    else ops.discard(p.id).catch(() => {});
+  }
 
   async function makePlan() {
     const my = ++gen;
@@ -59,8 +71,16 @@
   });
   onDestroy(() => {
     alive = false;
-    if (phase !== 'running') discard(plan);
+    if (phase === 'planning' || phase === 'review') discard(plan);
   });
+  /** Closing or reloading the tab does not run onDestroy. */
+  function pageHidden() {
+    if (phase === 'planning' || phase === 'review') discard(plan, true);
+  }
+  /** Back from the browser's page cache: the plan was dropped when the page was left, so count again. */
+  function pageShown(e: PageTransitionEvent) {
+    if (e.persisted && (phase === 'planning' || phase === 'review')) makePlan();
+  }
 
   function setInclude(on: boolean) {
     includeUnverified = on;
@@ -73,61 +93,131 @@
   const canRun = $derived(
     phase === 'review' && !!plan && plan.status === 'planned' && plan.items.length > 0 && understood && (risky.length === 0 || understoodLast)
   );
-  const progress = $derived(plan ? plan.items.filter((i) => i.status !== 'planned' && i.status !== 'in_progress').length : 0);
   const deleted = $derived(plan?.items.filter((i) => i.status === 'done') ?? []);
   const kept = $derived(plan?.items.filter((i) => i.status !== 'done') ?? []);
   const freed = $derived(deleted.reduce((n, i) => n + i.size, 0));
+  const settledCount = (v: OpView) => v.items.filter((i) => i.status !== 'planned' && i.status !== 'in_progress').length;
+  /** After a run that broke off, what the journal's item states mean for a file that is still listed. */
+  const whyKept: Record<string, string> = { planned: '还没轮到就中断了', in_progress: '删除到一半时中断，文件可能已经不在了' };
 
   async function run() {
     if (!canRun || !plan) return;
     const id = plan.id;
     const problems = plan.problems;
+    const total = plan.items.length;
     phase = 'running';
     error = '';
-    const refresh = async () => {
-      const v = await ops.get(id);
+    detached = false;
+    finished = 0;
+    // `problems` only exists on the plan; the journal does not repeat it.
+    const show = (v: OpView) => {
       if (alive) plan = { ...v, problems };
-      return v;
     };
-    const poll = setInterval(() => refresh().catch(() => {}), 1000);
+    // Progress is read from the operation list (a few numbers) rather than the whole journal:
+    // one batch can hold tens of thousands of files. One request at a time.
+    let over = false;
+    (async () => {
+      while (alive && !over) {
+        await sleep(1000);
+        const me = await ops.list().then((l) => l.find((o) => o.id === id), () => undefined);
+        if (me && !over) finished = Math.min(total, me.done + me.failed);
+      }
+    })();
     try {
       const v = await ops.executePurge(id);
-      plan = { ...v, problems };
+      over = true;
+      show(v);
       changed = true;
       phase = 'done';
     } catch (e) {
-      error = String(e);
-      // Refused before anything happened (a scan is running, say): back to the review.
-      // If the connection dropped instead, the server may still be deleting: follow its journal.
+      over = true;
+      await afterFailedCall(id, e, show);
+    }
+  }
+
+  /**
+   * The execute call brought no result. Either the server refused before touching anything (a scan
+   * is running, the plan was dropped in another window), or the connection broke while the server
+   * goes on deleting. The journal says which, and is followed until the run is over.
+   */
+  async function afterFailedCall(id: number, e: unknown, show: (v: OpView) => void) {
+    const refused = e instanceof ApiError && e.status !== 0;
+    if (!refused) detached = true;
+    let misses = 0;
+    while (alive) {
+      let v: OpView;
       try {
-        let v = await refresh();
-        while (alive && v.status === 'running') {
-          await new Promise((r) => setTimeout(r, 1000));
-          v = await refresh();
-        }
-        changed = v.status !== 'planned';
-        phase = v.status === 'planned' ? 'review' : 'done';
+        v = await ops.get(id);
       } catch {
+        // No answer several times in a row: the program was closed or the network is gone.
+        if (++misses >= 5) {
+          changed = true;
+          phase = 'lost';
+          return;
+        }
+        await sleep(1500);
+        continue;
+      }
+      misses = 0;
+      // Still marked as running after the server itself reported a failure: the run broke off
+      // and nobody is deleting any more. Only a lost connection leaves a run that is worth following.
+      if (v.status === 'running' && !refused) {
+        finished = settledCount(v);
+        await sleep(1500);
+        continue;
+      }
+      if (v.status === 'planned') {
+        // It never started.
+        error = refused ? String(e) : '刚才的请求没有得到后台的答复，删除还没有开始。请再点一次。';
+        phase = 'review';
+      } else if (v.status === 'discarded') {
+        // Dropped from another window: nothing was deleted, and this list can no longer be used.
+        await makePlan();
+        if (plan) error = '这份清单已经在别处被取消，刚才没有删除任何文件。已经重新清点，请再确认一次。';
+      } else {
+        show(v);
+        // A refusal that still left a finished run behind is worth showing; a broken connection is not.
+        error = refused ? String(e) : '';
         changed = true;
         phase = 'done';
       }
+      detached = false;
+      return;
     }
-    clearInterval(poll);
   }
 
   function close() {
-    if (phase === 'running') return;
-    discard(plan);
-    onclose(changed);
+    // While deleting, the dialog only closes if it has lost touch with the run (which then goes on without it).
+    if (phase === 'running' && !detached) return;
+    if (phase === 'planning' || phase === 'review') discard(plan);
+    onclose(changed || phase === 'running');
   }
 </script>
 
-<Sheet title={phase === 'done' ? '清理完成' : '永久删除隔离区里的文件'} onclose={close} dismissable={phase !== 'running'} width={820}>
+<svelte:window onpagehide={pageHidden} onpageshow={pageShown} />
+
+<Sheet
+  title={phase === 'done' ? (kept.length ? '清理结束' : '清理完成') : phase === 'lost' ? '清理结果未知' : '永久删除隔离区里的文件'}
+  onclose={close}
+  dismissable={phase !== 'running' || detached}
+  width={820}
+>
   {#if phase === 'planning'}
     <p class="muted wait"><LoaderCircle size={16} class="spin" /> 正在清点隔离区里的文件，并逐个确认它们在别处还有一份…</p>
+  {:else if phase === 'lost'}
+    <div class="result lost">
+      <TriangleAlert size={22} />
+      <div>
+        <b>和栖光后台失去了联系，不知道删除进行到了哪一步。</b>
+        <div class="small">
+          {#if plan}失去联系前已经处理了 <span class="tnum">{finished.toLocaleString()} / {plan.items.length.toLocaleString()}</span> 个文件。{/if}
+          已经删除的文件不能恢复。重新打开栖光后，这次清理会出现在“操作记录”里，隔离区页面也会重新清点剩下的文件。
+        </div>
+      </div>
+    </div>
   {:else if phase === 'done' && plan}
-    <div class="result">
-      <CircleCheck size={22} />
+    <div class="result" class:lost={!deleted.length}>
+      {#if deleted.length}<CircleCheck size={22} />{:else}<TriangleAlert size={22} />{/if}
       <div>
         <b class="tnum">已永久删除 {deleted.length.toLocaleString()} 个文件，释放了 {fmtBytes(freed)}。</b>
         {#if kept.length}<div class="warn small">有 {kept.length.toLocaleString()} 个文件没有删除，原因见下面。</div>{/if}
@@ -139,7 +229,7 @@
         {#each kept.slice(0, shown) as it (it.seq)}
           <li>
             <div class="mono path">{it.src}</div>
-            <span class="warn small">{itemStatusLabel[it.status] ?? it.status}{it.error ? `：${it.error}` : ''}</span>
+            <span class="warn small">{whyKept[it.status] ?? itemStatusLabel[it.status] ?? it.status}{it.error ? `：${it.error}` : ''}</span>
           </li>
         {/each}
       </ul>
@@ -157,8 +247,13 @@
 
     {#if plan}
       {#if phase === 'running'}
-        <div class="prog"><span style:width="{plan.items.length ? (progress / plan.items.length) * 100 : 0}%"></span></div>
-        <p class="muted small tnum">正在删除 {progress.toLocaleString()} / {plan.items.length.toLocaleString()}，请不要关闭栖光…</p>
+        <div class="prog"><span style:width="{plan.items.length ? (finished / plan.items.length) * 100 : 0}%"></span></div>
+        <p class="muted small tnum">正在删除 {finished.toLocaleString()} / {plan.items.length.toLocaleString()}，请不要关闭栖光…</p>
+        {#if detached}
+          <p class="warn small">
+            和后台的连接中断过，现在的进度是从操作记录里读回来的。关闭这个窗口不会中断清理，最后的结果会记在“操作记录”里。
+          </p>
+        {/if}
       {:else if plan.items.length}
         <p class="lead tnum">
           将删除 <b>{plan.items.length.toLocaleString()}</b> 个文件，释放 <b>{fmtBytes(plan.total_bytes)}</b>。
@@ -230,10 +325,10 @@
   {/if}
 
   {#snippet footer()}
-    {#if phase === 'done'}
-      <button class="primary" onclick={close}>完成</button>
+    {#if phase === 'done' || phase === 'lost'}
+      <button class="primary" onclick={close}>{phase === 'done' ? '完成' : '关闭'}</button>
     {:else}
-      <button onclick={close} disabled={phase === 'running'}>取消</button>
+      <button onclick={close} disabled={phase === 'running' && !detached}>{phase === 'running' ? '关闭' : '取消'}</button>
       <button class="destroy" onclick={run} disabled={!canRun}>
         {#if phase === 'running'}
           <LoaderCircle size={15} class="spin" />正在删除…
@@ -268,6 +363,8 @@
   .confirm input { width: 18px; height: 18px; flex: none; margin: 1px 0 0; accent-color: var(--bad); }
   .result { display: flex; gap: 12px; align-items: flex-start; margin: 6px 0 12px; line-height: 1.6; }
   .result > :global(svg) { color: var(--good); flex: none; margin-top: 2px; }
+  .result.lost > :global(svg) { color: var(--warn); }
+  .result .small { margin-top: 2px; }
   .prog { height: 6px; border-radius: 6px; background: var(--panel-3); overflow: hidden; margin: 14px 0 4px; }
   .prog span { display: block; height: 100%; background: var(--bad); transition: width .4s; }
   button.destroy { background: var(--bad); border-color: var(--bad); color: #fff; font-weight: 600; }

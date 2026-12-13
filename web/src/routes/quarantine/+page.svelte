@@ -3,7 +3,7 @@
   // disk space; here they can be reviewed, put back (undo of their operation) or deleted for good.
   import { onMount } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
-  import { ops, fmtBytes, opStatusLabel, type OpView, type QuarantineBatch, type QuarantineView } from '$lib/api';
+  import { ApiError, ops, fmtBytes, opStatusLabel, type OpView, type QuarantineBatch, type QuarantineView } from '$lib/api';
   import { toast } from '$lib/ui.svelte';
   import OpDialog from '$lib/OpDialog.svelte';
   import PurgeDialog from '$lib/PurgeDialog.svelte';
@@ -26,14 +26,20 @@
   async function refresh() {
     loading = true;
     try {
-      view = await ops.quarantine();
+      const v = await ops.quarantine();
+      // An older server has no such endpoint (and may answer with something else entirely).
+      if (!Array.isArray(v?.batches)) throw new ApiError('', 404);
+      view = v;
       error = '';
+      missing = false;
       // Batches that are gone (emptied, restored) drop out of the selection.
-      const names = new Set(view.batches.map((b) => b.name));
+      const names = new Set(v.batches.map((b) => b.name));
       for (const n of [...picked]) if (!names.has(n)) picked.delete(n);
+      // A folder without an operation number only goes along with everything; if something new
+      // turned up that is not picked, it cannot stay picked.
+      if (!allPicked) for (const b of v.batches) if (!numeric(b)) picked.delete(b.name);
     } catch (e) {
-      // An older server has no such endpoint.
-      if (view === null && /not found|404|请求失败/i.test(String(e))) missing = true;
+      if (view === null && e instanceof ApiError && (e.status === 404 || e.status === 405)) missing = true;
       else error = String(e);
     }
     loading = false;
@@ -68,6 +74,7 @@
     // Batches are addressed by operation number; "everything" is only sent when everything is really picked.
     if (chosen.every(numeric)) purge = { op_ids: chosen.map((b) => Number(b.name)) };
     else if (allPicked) purge = { all: true };
+    else toast('有一批不是按操作编号存放的，只能在全选时一起清理。请全选，或者取消勾选它。', 'error');
   }
   async function show(b: QuarantineBatch) {
     if (b.op_id === null) return;

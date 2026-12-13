@@ -1,7 +1,7 @@
 <script lang="ts">
   // Map source, proxy, offline packs and tile cache. Used in the settings page and as a sheet on the map.
   import { onMount } from 'svelte';
-  import { mapApi, fmtBytes, type MapConfig, type MapOffline, type MapPatch, type MapTest } from './api';
+  import { ApiError, mapApi, fmtBytes, type MapConfig, type MapOffline, type MapPatch, type MapTest } from './api';
   import { toast } from './ui.svelte';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import CircleCheck from '@lucide/svelte/icons/circle-check';
@@ -14,6 +14,7 @@
 
   let cfg = $state<MapConfig | null>(null);
   let missing = $state(false);
+  let loadError = $state('');
   // What is being edited; saved with one button so a half-typed address never breaks the map.
   let source = $state('');
   let template = $state('');
@@ -59,9 +60,14 @@
   const zooms = (o: MapOffline) => (o.min_zoom !== null && o.max_zoom !== null ? `${o.min_zoom}–${o.max_zoom} 级 · ` : '');
   async function load() {
     try {
-      adopt(await mapApi.config());
-    } catch {
-      missing = true;
+      const c = await mapApi.config();
+      // An older server has no such endpoint (and may answer with something else entirely).
+      if (!Array.isArray(c?.presets)) throw new ApiError('', 404);
+      adopt(c);
+      loadError = '';
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 404 || e.status === 405)) missing = true;
+      else loadError = String(e);
     }
   }
   onMount(load);
@@ -132,6 +138,8 @@
 
 {#if missing}
   <p class="muted small">当前运行的后台版本还不支持地图设置，更新栖光后这里会出现地图源、代理和离线地图的选项。</p>
+{:else if loadError && !cfg}
+  <p class="bad small">{loadError} <button class="link" onclick={load}>重试</button></p>
 {:else if !cfg}
   <p class="muted small"><LoaderCircle size={14} class="spin" /> 正在读取…</p>
 {:else}

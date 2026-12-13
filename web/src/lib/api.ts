@@ -71,6 +71,12 @@ export type Root = {
 
 /** Server errors are sentences meant for the user: `String(e)` gives them as they are, without "Error:". */
 export class ApiError extends Error {
+  /** HTTP status of the refusal; 0 when the server could not be reached at all. */
+  readonly status: number;
+  constructor(message: string, status = 0) {
+    super(message);
+    this.status = status;
+  }
   override toString() {
     return this.message;
   }
@@ -84,7 +90,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     throw new ApiError('连接不上栖光后台，请确认程序还在运行');
   }
   const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new ApiError((body as any).error ?? (r.statusText || `请求失败（${r.status}）`));
+  if (!r.ok) throw new ApiError((body as any).error ?? (r.statusText || `请求失败（${r.status}）`), r.status);
   return body as T;
 }
 
@@ -336,6 +342,10 @@ export const ops = {
   execute: (id: number) => post<OpView>(`/api/ops/${id}/execute`),
   undo: (id: number) => post<OpView>(`/api/ops/${id}/undo`),
   discard: (id: number) => post(`/api/ops/${id}/discard`),
+  /** The same while the page is being closed or reloaded: the request outlives the page, its answer is not awaited. */
+  discardOnUnload: (id: number) => {
+    fetch(`/api/ops/${id}/discard`, { method: 'POST', headers: { 'content-type': 'application/json' }, keepalive: true }).catch(() => {});
+  },
   /** What is set aside in the quarantine folders right now, measured on the connected drives. */
   quarantine: () => req<QuarantineView>('/api/quarantine'),
   /** Plan emptying the quarantine. Nothing is deleted until `executePurge`. */
