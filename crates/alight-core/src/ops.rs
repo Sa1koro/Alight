@@ -4,8 +4,11 @@
 //! user, then executed with a write-ahead journal per file, and undoable.
 //! "Delete" means moving into `<library folder>/.alight-quarantine/<op id>/...`
 //! inside the added folder the file belongs to (same volume, so a rename: instant
-//! and space-free). Nothing is ever overwritten, and
-//! nothing is permanently deleted by this module.
+//! and space-free). Nothing is ever overwritten.
+//!
+//! The single exception to "nothing is permanently deleted" is emptying the quarantine
+//! (`purge`): planned and listed like any operation, but it needs an explicit
+//! confirmation to run and cannot be undone.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -25,12 +28,15 @@ pub const QUARANTINE_DIR: &str = ".alight-quarantine";
 pub struct PlanItem {
     pub seq: i64,
     /// rename | copy (to another drive, original set aside) | uncopy (undo of copy)
+    /// | delete (purge: `src` is removed for good, `dst` is empty)
     pub action: String,
     pub file_id: Option<i64>,
     pub src: String,
     pub dst: String,
     pub size: i64,
     pub status: String,
+    /// Why the item failed or was skipped. On a planned `delete` item: a warning that no
+    /// other copy of the file could be confirmed.
     pub error: Option<String>,
 }
 
@@ -54,6 +60,7 @@ pub struct OpView {
     /// Only filled right after planning: files that were left out and why.
     pub problems: Vec<Problem>,
     pub total_bytes: i64,
+    pub undoable: bool,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -69,6 +76,12 @@ pub struct OpSummary {
     pub done: i64,
     pub failed: i64,
     pub bytes: i64,
+    pub undoable: bool,
+}
+
+/// An operation can be undone when it is finished and some of its files are still where it put them.
+fn undoable(kind: &str, status: &str, done_items: i64) -> bool {
+    !matches!(kind, "undo" | "purge") && matches!(status, "done" | "partial") && done_items > 0
 }
 
 #[derive(Debug, Clone)]
@@ -164,7 +177,7 @@ enum Outcome {
     Failed(String),
 }
 
-fn journal(conn: &Connection, item: i64, status: &str) -> Result<()> {
+pub(crate) fn journal(conn: &Connection, item: i64, status: &str) -> Result<()> {
     conn.execute(
         "UPDATE operation_item SET status = ?2, error = NULL WHERE id = ?1",
         params![item, status],
@@ -173,7 +186,7 @@ fn journal(conn: &Connection, item: i64, status: &str) -> Result<()> {
 }
 
 /// The source must still be the file that was planned.
-fn unchanged(path: &Path, size: i64, mtime: &str) -> Option<String> {
+pub(crate) fn unchanged(path: &Path, size: i64, mtime: &str) -> Option<String> {
     match std::fs::metadata(path) {
         Ok(m) => {
             let mt = m.modified().map(fmt_time).unwrap_or_default();
@@ -212,7 +225,13 @@ fn quarantine_path(conn: &Connection, volume_id: i64, rel: &str, op: i64) -> Res
 }
 
 impl Library {
-    fn new_op(&self, conn: &Connection, kind: &str, undo_of: Option<i64>, note: Option<&str>) -> Result<i64> {
+    pub(crate) fn new_op(
+        &self,
+        conn: &Connection,
+        kind: &str,
+        undo_of: Option<i64>,
+        note: Option<&str>,
+    ) -> Result<i64> {
         conn.execute(
             "INSERT INTO operation (kind, status, undo_of, note, created_at) VALUES (?1, 'planned', ?2, ?3, ?4)",
             params![kind, undo_of, note, now()],
@@ -220,7 +239,7 @@ impl Library {
         Ok(conn.last_insert_rowid())
     }
 
-    fn mount_path(&self, mounts: &HashMap<i64, PathBuf>, volume_id: i64, rel: &str) -> String {
+    pub(crate) fn mount_path(&self, mounts: &HashMap<i64, PathBuf>, volume_id: i64, rel: &str) -> String {
         match mounts.get(&volume_id) {
             Some(m) => paths::join(m, rel).to_string_lossy().into_owned(),
             None => rel.to_string(),
@@ -520,7 +539,8 @@ impl Library {
     pub fn op_view(&self, op: i64) -> Result<OpView> {
         let conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
-        let (kind, status, undo_of, note, created_at, finished_at) = conn.query_row(
+        type Head = (String, String, Option<i64>, Option<String>, String, Option<String>);
+        let (kind, status, undo_of, note, created_at, finished_at): Head = conn.query_row(
             "SELECT kind, status, undo_of, note, created_at, finished_at FROM operation WHERE id = ?1",
             [op],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
@@ -543,12 +563,16 @@ impl Library {
                     "uncopy" => (dst_vid.unwrap_or(vid), aside.unwrap_or(src), vid),
                     _ => (vid, src, vid),
                 };
+                let dst = match action.as_str() {
+                    "delete" => String::new(),
+                    _ => self.mount_path(&mounts, dst_vid, &dst),
+                };
                 Ok(PlanItem {
                     seq: r.get(0)?,
                     action,
                     file_id: r.get(1)?,
                     src: self.mount_path(&mounts, src_vid, &src_rel),
-                    dst: self.mount_path(&mounts, dst_vid, &dst),
+                    dst,
                     size: r.get(5)?,
                     status: r.get(6)?,
                     error: r.get(7)?,
@@ -556,7 +580,9 @@ impl Library {
             })?
             .collect::<Result<_, _>>()?;
         let total_bytes = items.iter().map(|i| i.size).sum();
+        let done = items.iter().filter(|i| i.status == "done").count() as i64;
         Ok(OpView {
+            undoable: undoable(&kind, &status, done),
             id: op,
             kind,
             status,
@@ -580,16 +606,20 @@ impl Library {
              GROUP BY o.id ORDER BY o.id DESC LIMIT ?1",
         )?;
         let rows = st.query_map([limit], |r| {
+            let kind: String = r.get(1)?;
+            let status: String = r.get(2)?;
+            let done = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
             Ok(OpSummary {
+                undoable: undoable(&kind, &status, done),
                 id: r.get(0)?,
-                kind: r.get(1)?,
-                status: r.get(2)?,
+                kind,
+                status,
                 undo_of: r.get(3)?,
                 note: r.get(4)?,
                 created_at: r.get(5)?,
                 finished_at: r.get(6)?,
                 files: r.get(7)?,
-                done: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                done,
                 failed: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
                 bytes: r.get(10)?,
             })
@@ -613,6 +643,11 @@ impl Library {
     /// Execute (or resume) an operation. Each file: verify it is unchanged since
     /// planning, journal `in_progress`, rename without overwrite, journal `done`.
     pub fn execute_op(&self, op: i64) -> Result<OpView> {
+        self.execute_op_confirmed(op, false)
+    }
+
+    /// `confirm_permanent_delete` must be true to run a purge; it has no effect on other operations.
+    pub fn execute_op_confirmed(&self, op: i64, confirm_permanent_delete: bool) -> Result<OpView> {
         if self.progress.snapshot().running {
             bail!("正在扫描，请等扫描结束后再执行");
         }
@@ -634,6 +669,28 @@ impl Library {
             }
             _ => kind.clone(),
         };
+        if kind == "purge" {
+            if !confirm_permanent_delete {
+                bail!("清空隔离区会永久删除文件，需要明确确认后才能执行");
+            }
+            if status != "planned" {
+                bail!("这次清理已经开始过，请重新建立清理计划");
+            }
+            conn.execute("UPDATE operation SET status = 'running' WHERE id = ?1", [op])?;
+            self.execute_purge(&mut conn, &mounts, op)?;
+            let failed: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM operation_item WHERE operation_id = ?1 AND status != 'done'",
+                [op],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "UPDATE operation SET status = ?2, finished_at = ?3 WHERE id = ?1",
+                params![op, if failed == 0 { "done" } else { "partial" }, now()],
+            )?;
+            dedupe::run(&mut conn, &mounts, &self.progress)?;
+            drop(_guard);
+            return self.op_view(op);
+        }
         conn.execute("UPDATE operation SET status = 'running' WHERE id = ?1", [op])?;
 
         let items: Vec<Item> = {
@@ -898,6 +955,12 @@ impl Library {
         if kind == "undo" {
             bail!("撤销操作本身不能再撤销");
         }
+        if kind == "purge" {
+            bail!("清空隔离区是永久删除，无法撤销");
+        }
+        if status == "purged" {
+            bail!("这次操作放进隔离区的文件已经被永久删除，无法撤销");
+        }
         if !matches!(status.as_str(), "done" | "partial") {
             bail!("这个操作不能撤销（状态：{status}）");
         }
@@ -972,14 +1035,21 @@ impl Library {
     /// Resume operations that were interrupted (power loss, crash).
     pub fn recover_ops(&self) -> Result<Vec<i64>> {
         let conn = self.conn()?;
-        let ids: Vec<i64> = {
-            let mut st = conn.prepare("SELECT id FROM operation WHERE status = 'running' ORDER BY id")?;
-            let rows = st.query_map([], |r| r.get(0))?;
+        let running: Vec<(i64, String)> = {
+            let mut st = conn.prepare("SELECT id, kind FROM operation WHERE status = 'running' ORDER BY id")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<Result<_, _>>()?
         };
         drop(conn);
-        for id in &ids {
-            self.execute_op(*id)?;
+        let mut ids = Vec::new();
+        for (id, kind) in running {
+            if kind == "purge" {
+                // Permanent deletion never continues without the user asking again.
+                self.close_interrupted_purge(id)?;
+            } else {
+                self.execute_op(id)?;
+            }
+            ids.push(id);
         }
         Ok(ids)
     }

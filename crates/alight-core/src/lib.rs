@@ -3,7 +3,8 @@
 //! Safety rule for the whole crate: everything here only READS the user's media
 //! volumes. The only writes go to the library directory (database + caches).
 //! Moving or "deleting" (quarantining) media files happens only in `ops`, through a
-//! planned, journaled, undoable operation.
+//! planned, journaled, undoable operation. Emptying the quarantine (`purge`) is the one
+//! permanent deletion: planned, explicitly confirmed, journaled, not undoable.
 
 pub mod ai;
 pub mod dates;
@@ -18,7 +19,9 @@ pub mod media;
 pub mod metadata;
 pub mod ops;
 pub mod paths;
+pub mod playback;
 pub mod progress;
+pub mod purge;
 pub mod query;
 pub mod scanner;
 pub mod storage;

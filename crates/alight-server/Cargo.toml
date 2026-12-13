@@ -22,5 +22,6 @@ clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 chrono.workspace = true
-ureq = { version = "3", default-features = false, features = ["native-tls", "json", "gzip", "win-system-proxy"] }
+ureq = { version = "3", default-features = false, features = ["native-tls", "json", "gzip", "win-system-proxy", "socks-proxy"] }
+futures-util = { version = "0.3", default-features = false }
 base64 = "0.22"

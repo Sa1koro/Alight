@@ -676,67 +676,36 @@ impl Library {
 
     fn make_thumbnails(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>) -> Result<()> {
         let p = &self.progress;
-        struct Job {
-            asset_id: i64,
-            path: PathBuf,
-            class: MediaClass,
-            proxy: Option<PathBuf>,
-            orientation: Option<i64>,
-        }
         conn.execute(
             "UPDATE asset SET thumb_status = 'cloud' WHERE thumb_status = 'pending'
                AND primary_file_id IN (SELECT id FROM file WHERE cloud = 1)",
             [],
         )?;
-        let jobs: Vec<Job> = {
-            let mut st = conn.prepare(
-                "SELECT a.id, f.volume_id, f.rel_path, f.media_class, a.orientation,
-                        (SELECT px.rel_path FROM file px WHERE px.asset_id = a.id AND px.role = 'proxy' AND px.state = 'present' LIMIT 1)
-                 FROM asset a JOIN file f ON f.id = a.primary_file_id
+        let jobs: Vec<(i64, MediaSource)> = {
+            let mut st = conn.prepare(&format!(
+                "SELECT {SOURCE_COLS} FROM asset a JOIN file f ON f.id = a.primary_file_id
                  WHERE a.thumb_status = 'pending' AND f.state = 'present'
-                 ORDER BY a.taken_at_utc DESC",
-            )?;
-            let rows = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                ))
-            })?;
+                 ORDER BY a.taken_at_utc DESC"
+            ))?;
+            let rows = st.query_map([], source_row)?;
             rows.filter_map(|r| r.ok())
-                .filter_map(|(id, vid, rel, class, o, proxy)| {
-                    let m = mounts.get(&vid)?;
-                    Some(Job {
-                        asset_id: id,
-                        path: paths::join(m, &rel),
-                        class: MediaClass::parse(&class),
-                        proxy: proxy.map(|p| paths::join(m, &p)),
-                        orientation: o,
-                    })
-                })
+                .filter_map(|row| Some((row.asset_id, row.locate(|vid| mounts.get(&vid).cloned())?)))
                 .collect()
         };
         p.set_stage("生成缩略图", jobs.len() as u64);
+        metadata::set_pool_keep(rayon::current_num_threads());
+        let mut failed = 0u64;
         for chunk in jobs.chunks(128) {
             if p.cancelled() {
                 break;
             }
             let results: Vec<(i64, Result<String>)> = chunk
                 .par_iter()
-                .map(|j| {
-                    let out = thumbs::cache_path(&self.cache_dir, "thumbs", j.asset_id);
-                    let src = thumbs::Source {
-                        path: &j.path,
-                        class: j.class,
-                        proxy: j.proxy.as_deref(),
-                        orientation: j.orientation,
-                    };
-                    let r = self.render_thumb(&src, &out);
+                .map(|(asset_id, src)| {
+                    let out = thumbs::cache_path(&self.cache_dir, "thumbs", *asset_id);
+                    let r = self.render_thumb(&src.as_source(), &out);
                     p.inc(1);
-                    (j.asset_id, r)
+                    (*asset_id, r)
                 })
                 .collect();
             let tx = conn.transaction()?;
@@ -744,24 +713,79 @@ impl Library {
                 match r {
                     Ok(rel) => {
                         tx.execute(
-                            "UPDATE asset SET thumb_status = 'ok', thumb_path = ?2 WHERE id = ?1",
+                            "UPDATE asset SET thumb_status = 'ok', thumb_path = ?2, thumb_error = NULL WHERE id = ?1",
                             params![id, rel],
                         )?;
                     }
                     Err(e) => {
-                        tracing::debug!("thumbnail failed for asset {id}: {e}");
-                        tx.execute("UPDATE asset SET thumb_status = 'failed' WHERE id = ?1", [id])?;
+                        failed += 1;
+                        tracing::debug!("thumbnail failed for asset {id}: {e:#}");
+                        tx.execute(
+                            "UPDATE asset SET thumb_status = 'failed', thumb_error = ?2 WHERE id = ?1",
+                            params![id, short_error(&e)],
+                        )?;
                     }
                 }
             }
             tx.commit()?;
         }
+        metadata::set_pool_keep(2);
+        if failed > 0 {
+            p.note(format!(
+                "有 {failed} 个文件没能生成缩略图，原因可以在设置的“解码工具”里查看"
+            ));
+        }
         Ok(())
+    }
+
+    /// Only the thumbnail stage: used to retry failures after a decoder fix or a tool install.
+    pub fn run_thumbnails(&self) -> Result<()> {
+        let mut conn = self.conn()?;
+        let mounts = self.refresh_volumes(&conn)?;
+        self.make_thumbnails(&mut conn, &mounts)?;
+        if !self.progress.cancelled() {
+            conn.execute("DELETE FROM setting WHERE key = 'thumb_retry'", [])?;
+        }
+        Ok(())
+    }
+
+    /// Whether a migration asked for earlier thumbnail failures to be retried.
+    pub fn thumb_retry_wanted(&self) -> bool {
+        self.conn()
+            .and_then(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM setting WHERE key = 'thumb_retry')
+                        AND EXISTS (SELECT 1 FROM asset WHERE thumb_status = 'pending')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Mark failed thumbnails for another try. Returns how many.
+    pub fn retry_failed_thumbs(&self) -> Result<usize> {
+        let conn = self.conn()?;
+        Ok(conn.execute(
+            "UPDATE asset SET thumb_status = 'pending', thumb_error = NULL WHERE thumb_status = 'failed'",
+            [],
+        )?)
+    }
+
+    /// The most common reasons thumbnails failed, with counts and one example asset each.
+    pub fn thumb_failures(&self) -> Result<Vec<(String, i64, i64)>> {
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "SELECT COALESCE(thumb_error, '原因未记录'), COUNT(*), MAX(id) FROM asset
+             WHERE thumb_status = 'failed' GROUP BY 1 ORDER BY 2 DESC LIMIT 20",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn render_thumb(&self, src: &thumbs::Source, out: &Path) -> Result<String> {
         if matches!(src.class, MediaClass::Audio | MediaClass::Other) {
-            bail!("unsupported");
+            bail!("这种文件没有画面");
         }
         thumbs::render(src, thumbs::THUMB_EDGE, out)?;
         Ok(out
@@ -771,91 +795,199 @@ impl Library {
             .replace('\\', "/"))
     }
 
+    fn asset_source(&self, conn: &Connection, asset_id: i64) -> Result<Option<SourceRow>> {
+        Ok(conn
+            .query_row(
+                &format!("SELECT {SOURCE_COLS} FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1"),
+                [asset_id],
+                source_row,
+            )
+            .optional()?)
+    }
+
+    fn locate_volume(&self, conn: &Connection, volume_id: i64) -> Option<PathBuf> {
+        let key: String = conn
+            .query_row("SELECT volume_key FROM volume WHERE id = ?1", [volume_id], |r| r.get(0))
+            .ok()?;
+        volume::locate(&key)
+    }
+
     /// Thumbnail for one asset, rendered now if the background pass has not reached it yet.
     /// Returns None when there is no thumbnail (failed, unsupported, cloud-only or offline).
     pub fn thumb_now(&self, asset_id: i64) -> Result<Option<PathBuf>> {
+        self.thumb_for(asset_id, false).map(|r| r.ok())
+    }
+
+    /// Like `thumb_now`, but tries again even after an earlier failure and says why it failed.
+    pub fn thumb_retry(&self, asset_id: i64) -> Result<std::result::Result<PathBuf, String>> {
+        self.thumb_for(asset_id, true)
+    }
+
+    fn thumb_for(&self, asset_id: i64, force: bool) -> Result<std::result::Result<PathBuf, String>> {
         let conn = self.conn()?;
-        type Row = (String, Option<String>, i64, String, Option<i64>, Option<i64>, i64);
-        let row: Option<Row> = conn
-            .query_row(
-                "SELECT a.thumb_status, a.thumb_path, f.id, f.media_class, a.orientation,
-                        (SELECT px.id FROM file px WHERE px.asset_id = a.id AND px.role = 'proxy' AND px.state = 'present' LIMIT 1),
-                        f.cloud
-                 FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1",
-                [asset_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-            )
-            .optional()?;
-        let Some((status, rel, fid, class, orientation, proxy, cloud)) = row else {
-            return Ok(None);
+        let Some(row) = self.asset_source(&conn, asset_id)? else {
+            return Ok(Err("没有这个项目".into()));
         };
-        if let Some(rel) = rel.filter(|_| status == "ok") {
-            let p = self.cache_dir.join(rel);
-            if p.is_file() {
-                return Ok(Some(p));
+        if !force {
+            if let Some(rel) = row.thumb_path.as_ref().filter(|_| row.thumb_status == "ok") {
+                let p = self.cache_dir.join(rel);
+                if p.is_file() {
+                    return Ok(Ok(p));
+                }
             }
         }
         // A stale thumbnail from before a change is still better than nothing while waiting.
         let out = thumbs::cache_path(&self.cache_dir, "thumbs", asset_id);
+        let stale = |why: &str| match out.is_file() {
+            true => Ok(out.clone()),
+            false => Err(why.to_string()),
+        };
         // "ok" with the file gone (cache deleted or library folder moved): make it again.
-        let status = if status == "ok" { "pending".to_string() } else { status };
-        if status != "pending" || cloud != 0 {
-            return Ok(out.is_file().then_some(out));
+        let pending = force || matches!(row.thumb_status.as_str(), "pending" | "ok");
+        if row.cloud {
+            return Ok(stale("文件只在云端，没有下载到本机"));
         }
-        let Some(path) = self.file_path(&conn, fid)? else {
-            return Ok(out.is_file().then_some(out));
+        if !pending {
+            return Ok(stale(row.thumb_error.as_deref().unwrap_or("之前生成失败")));
+        }
+        let Some(src) = row.locate(|vid| self.locate_volume(&conn, vid)) else {
+            return Ok(stale("所在硬盘没有连接"));
         };
-        let proxy = match proxy {
-            Some(id) => self.file_path(&conn, id)?,
-            None => None,
-        };
-        let src = thumbs::Source {
-            path: &path,
-            class: MediaClass::parse(&class),
-            proxy: proxy.as_deref(),
-            orientation,
-        };
-        match self.render_thumb(&src, &out) {
+        match self.render_thumb(&src.as_source(), &out) {
             Ok(rel) => {
                 conn.execute(
-                    "UPDATE asset SET thumb_status = 'ok', thumb_path = ?2 WHERE id = ?1 AND thumb_status IN ('pending', 'ok')",
+                    "UPDATE asset SET thumb_status = 'ok', thumb_path = ?2, thumb_error = NULL WHERE id = ?1",
                     params![asset_id, rel],
                 )?;
-                Ok(Some(out))
+                Ok(Ok(out))
             }
             Err(e) => {
-                tracing::debug!("thumbnail failed for asset {asset_id}: {e}");
+                tracing::debug!("thumbnail failed for asset {asset_id}: {e:#}");
+                let why = short_error(&e);
                 conn.execute(
-                    "UPDATE asset SET thumb_status = 'failed' WHERE id = ?1 AND thumb_status = 'pending'",
-                    [asset_id],
+                    "UPDATE asset SET thumb_status = 'failed', thumb_error = ?2
+                     WHERE id = ?1 AND thumb_status IN ('pending', 'failed')",
+                    params![asset_id, why],
                 )?;
-                Ok(None)
+                Ok(Err(why))
             }
         }
     }
 
     /// Large preview for formats the browser cannot show (HEIC, RAW, TIFF...). Cached.
     pub fn preview(&self, asset_id: i64) -> Result<PathBuf> {
-        let out = thumbs::cache_path(&self.cache_dir, "previews", asset_id);
-        if out.is_file() {
+        self.preview_sized(asset_id, false)
+    }
+
+    /// `full` keeps the original resolution (for 1:1 viewing) instead of 2048 pixels.
+    pub fn preview_sized(&self, asset_id: i64, full: bool) -> Result<PathBuf> {
+        let conn = self.conn()?;
+        let row = self.asset_source(&conn, asset_id)?.context("没有这个项目")?;
+        // The cache name carries the source file's identity, so an edited file gets a new preview.
+        let sub = if full { "full" } else { "previews" };
+        let out = thumbs::cache_path(&self.cache_dir, sub, asset_id);
+        let stamp = out.with_extension("key");
+        let key = row.thumb_key.clone().unwrap_or_default();
+        if out.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|k| k == key) {
             return Ok(out);
         }
-        let conn = self.conn()?;
-        let (fid, class, orientation): (i64, String, Option<i64>) = conn.query_row(
-            "SELECT f.id, f.media_class, a.orientation FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1",
-            [asset_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let path = self.file_path(&conn, fid)?.context("硬盘未连接")?;
-        let src = thumbs::Source {
-            path: &path,
-            class: MediaClass::parse(&class),
-            proxy: None,
-            orientation,
-        };
-        thumbs::render(&src, thumbs::PREVIEW_EDGE, &out)?;
+        if row.cloud {
+            bail!("文件只在云端，没有下载到本机");
+        }
+        let src = row.locate(|vid| self.locate_volume(&conn, vid)).context("硬盘未连接")?;
+        let edge = if full { thumbs::FULL_EDGE } else { thumbs::PREVIEW_EDGE };
+        thumbs::render(&src.as_source(), edge, &out)?;
+        let _ = std::fs::write(&stamp, key);
         Ok(out)
     }
+}
+
+/// Everything needed to decode an asset's picture, as one query row.
+pub(crate) const SOURCE_COLS: &str = "a.id, f.volume_id, f.rel_path, f.media_class, a.orientation, a.width, a.height,
+    (SELECT px.rel_path FROM file px WHERE px.asset_id = a.id AND px.role = 'proxy' AND px.state = 'present' LIMIT 1),
+    (SELECT lv.rel_path FROM file lv WHERE lv.asset_id = a.id AND lv.role = 'live_video' AND lv.state = 'present'
+       AND lv.cloud = 0 LIMIT 1),
+    f.cloud, a.thumb_status, a.thumb_path, a.thumb_error, a.thumb_key";
+
+pub(crate) struct SourceRow {
+    pub asset_id: i64,
+    volume_id: i64,
+    rel: String,
+    class: MediaClass,
+    orientation: Option<i64>,
+    size: Option<(u32, u32)>,
+    proxy: Option<String>,
+    live: Option<String>,
+    pub cloud: bool,
+    pub thumb_status: String,
+    pub thumb_path: Option<String>,
+    pub thumb_error: Option<String>,
+    pub thumb_key: Option<String>,
+}
+
+pub(crate) fn source_row(r: &rusqlite::Row) -> rusqlite::Result<SourceRow> {
+    let (w, h): (Option<i64>, Option<i64>) = (r.get(5)?, r.get(6)?);
+    Ok(SourceRow {
+        asset_id: r.get(0)?,
+        volume_id: r.get(1)?,
+        rel: r.get(2)?,
+        class: MediaClass::parse(&r.get::<_, String>(3)?),
+        orientation: r.get(4)?,
+        size: match (w, h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+            _ => None,
+        },
+        proxy: r.get(7)?,
+        live: r.get(8)?,
+        cloud: r.get::<_, i64>(9)? != 0,
+        thumb_status: r.get(10)?,
+        thumb_path: r.get(11)?,
+        thumb_error: r.get(12)?,
+        thumb_key: r.get(13)?,
+    })
+}
+
+impl SourceRow {
+    /// Absolute paths, or None while the volume is offline. Companion files share the volume.
+    pub fn locate(&self, mount_of: impl Fn(i64) -> Option<PathBuf>) -> Option<MediaSource> {
+        let m = mount_of(self.volume_id)?;
+        Some(MediaSource {
+            path: paths::join(&m, &self.rel),
+            class: self.class,
+            orientation: self.orientation,
+            size: self.size,
+            proxy: self.proxy.as_ref().map(|p| paths::join(&m, p)),
+            live: self.live.as_ref().map(|p| paths::join(&m, p)),
+        })
+    }
+}
+
+pub(crate) struct MediaSource {
+    pub path: PathBuf,
+    pub class: MediaClass,
+    orientation: Option<i64>,
+    size: Option<(u32, u32)>,
+    proxy: Option<PathBuf>,
+    live: Option<PathBuf>,
+}
+
+impl MediaSource {
+    pub fn as_source(&self) -> thumbs::Source<'_> {
+        thumbs::Source {
+            path: &self.path,
+            class: self.class,
+            proxy: self.proxy.as_deref(),
+            orientation: self.orientation,
+            live_video: self.live.as_deref(),
+            expect: self.size,
+        }
+    }
+}
+
+/// One line for the database and the UI.
+fn short_error(e: &anyhow::Error) -> String {
+    let s = format!("{e:#}").replace(['\r', '\n'], " ");
+    s.chars().take(300).collect()
 }
 
 /// `\\?\C:\x` -> `C:\x` so paths match what users and GetVolumePathName expect.

@@ -21,6 +21,23 @@ pub struct Source<'a> {
     /// Low-resolution proxy to prefer for video frames (Insta360 LRV).
     pub proxy: Option<&'a Path>,
     pub orientation: Option<i64>,
+    /// Video half of a Live Photo: one of its frames stands in when the still cannot be decoded.
+    pub live_video: Option<&'a Path>,
+    /// Pixel size from the metadata, to notice a decoder that only returned one tile of a HEIC.
+    pub expect: Option<(u32, u32)>,
+}
+
+impl<'a> Source<'a> {
+    pub fn new(path: &'a Path, class: MediaClass) -> Self {
+        Source {
+            path,
+            class,
+            proxy: None,
+            orientation: None,
+            live_video: None,
+            expect: None,
+        }
+    }
 }
 
 pub fn cache_path(cache_dir: &Path, sub: &str, asset_id: i64) -> PathBuf {
@@ -29,6 +46,9 @@ pub fn cache_path(cache_dir: &Path, sub: &str, asset_id: i64) -> PathBuf {
         .join(format!("{:02x}", asset_id % 256))
         .join(format!("{asset_id}.jpg"))
 }
+
+/// `edge` value for "keep the original resolution".
+pub const FULL_EDGE: u32 = u32::MAX;
 
 /// Render a JPEG no larger than `edge` pixels on its long side. Returns its size.
 pub fn render(src: &Source, edge: u32, out: &Path) -> Result<(u32, u32)> {
@@ -50,7 +70,8 @@ pub fn render(src: &Source, edge: u32, out: &Path) -> Result<(u32, u32)> {
     let tmp = out.with_extension(format!("{:?}.{nonce}.tmp", std::thread::current().id()).replace(['(', ')'], ""));
     {
         let mut buf = Vec::new();
-        JpegEncoder::new_with_quality(&mut buf, 80).encode_image(&rgb)?;
+        let quality = if edge <= THUMB_EDGE { 80 } else { 88 };
+        JpegEncoder::new_with_quality(&mut buf, quality).encode_image(&rgb)?;
         std::fs::write(&tmp, &buf)?;
     }
     std::fs::rename(&tmp, out)?;
@@ -59,9 +80,12 @@ pub fn render(src: &Source, edge: u32, out: &Path) -> Result<(u32, u32)> {
 
 /// Decode a JPEG at the smallest DCT scale that is still at least `edge` on its long side.
 pub fn decode_jpeg_scaled(path: &Path, edge: u32) -> Result<DynamicImage> {
+    jpeg_scaled(std::io::BufReader::new(std::fs::File::open(path)?), edge)
+}
+
+fn jpeg_scaled<R: std::io::Read>(reader: R, edge: u32) -> Result<DynamicImage> {
     use jpeg_decoder::{Decoder, PixelFormat};
-    let file = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut dec = Decoder::new(file);
+    let mut dec = Decoder::new(reader);
     dec.read_info()?;
     let info = dec.info().context("no JPEG header")?;
     let (w, h) = (info.width as u32, info.height as u32);
@@ -80,6 +104,29 @@ pub fn decode_jpeg_scaled(path: &Path, edge: u32) -> Result<DynamicImage> {
     img.context("unsupported JPEG pixel format")
 }
 
+/// JPEG bytes in memory, DCT-scaled when possible.
+fn jpeg_bytes(bytes: &[u8], edge: u32) -> Result<DynamicImage> {
+    jpeg_scaled(Cursor::new(bytes), edge).or_else(|_| Ok(image::load_from_memory(bytes)?))
+}
+
+fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    dec.read_info().ok()?;
+    dec.info().map(|i| (i.width as u32, i.height as u32))
+}
+
+fn ext_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+/// HEIF containers (HEVC or AV1 inside): stills that FFmpeg decodes and rotates itself.
+fn is_heif(path: &Path) -> bool {
+    matches!(ext_lower(path).as_str(), "heic" | "heif" | "hif" | "avif")
+}
+
 fn decode(src: &Source, edge: u32) -> Result<DynamicImage> {
     match src.class {
         MediaClass::Image | MediaClass::InstaPhoto => {
@@ -91,7 +138,7 @@ fn decode(src: &Source, edge: u32) -> Result<DynamicImage> {
                     return Ok(img);
                 }
             }
-            let mut img = reader.decode()?;
+            let mut img = reader.decode().context("图片文件损坏或不完整")?;
             orient(&mut img, src.orientation);
             Ok(img)
         }
@@ -99,38 +146,42 @@ fn decode(src: &Source, edge: u32) -> Result<DynamicImage> {
             // Radiance .hdr / OpenEXR: decode as linear float and tone-map, FFmpeg as fallback.
             match decode_float(src.path) {
                 Ok(img) => Ok(tone_map(&img)),
-                Err(_) => ffmpeg_frame(src.path, edge, false),
+                Err(_) => ffmpeg_still(src.path, edge),
             }
         }
+        MediaClass::ImageSpecial if is_heif(src.path) => decode_heif(src, edge),
         MediaClass::Raw | MediaClass::ImageSpecial => {
             // Embedded previews first (fast, already rendered by the camera).
-            for tag in ["-JpgFromRaw", "-PreviewImage", "-OtherImage"] {
-                if let Ok(bytes) = exiftool_binary(src.path, tag) {
-                    if bytes.len() > 1024 {
-                        if let Ok(mut img) = image::load_from_memory(&bytes) {
-                            if img.width().max(img.height()) >= 320 {
-                                orient(&mut img, src.orientation);
-                                return Ok(img);
-                            }
-                        }
-                    }
-                }
-            }
-            // HEIC / AVIF / EXR and friends through FFmpeg (it applies rotation itself).
-            if let Ok(img) = ffmpeg_frame(src.path, edge, false) {
+            let mut why = Vec::new();
+            let previews = embedded_previews(src.path).unwrap_or_else(|e| {
+                why.push(format!("{e:#}"));
+                Vec::new()
+            });
+            if let Some(mut img) = pick_preview(&previews, edge, 320) {
+                orient(&mut img, src.orientation);
                 return Ok(img);
             }
-            if let Ok(bytes) = exiftool_binary(src.path, "-ThumbnailImage") {
-                if let Ok(mut img) = image::load_from_memory(&bytes) {
-                    orient(&mut img, src.orientation);
-                    return Ok(img);
-                }
+            // JXL, PSD, some DNG and friends through FFmpeg.
+            match ffmpeg_still(src.path, edge) {
+                Ok(img) => return Ok(img),
+                Err(e) => why.push(format!("{e:#}")),
             }
-            bail!("no decoder could read this file")
+            if let Some(mut img) = pick_preview(&previews, edge, 1) {
+                orient(&mut img, src.orientation);
+                return Ok(img);
+            }
+            why.insert(0, "文件里没有内嵌预览图".into());
+            bail!("{}", why.join("；"))
         }
         MediaClass::Video | MediaClass::InstaVideo | MediaClass::InstaProxy => {
             let p = src.proxy.unwrap_or(src.path);
-            ffmpeg_frame(p, edge, true).or_else(|_| ffmpeg_frame(src.path, edge, false))
+            ffmpeg_frame(p, edge, true).or_else(|e| {
+                if p == src.path {
+                    Err(e)
+                } else {
+                    ffmpeg_frame(src.path, edge, true)
+                }
+            })
         }
         _ => bail!("unsupported media class"),
     }
@@ -196,6 +247,163 @@ fn orient(img: &mut DynamicImage, o: Option<i64>) {
     }
 }
 
+/// iPhone and camera HEIC / AVIF. FFmpeg puts the tiles together and applies the rotation stored
+/// in the file, so its output is shown as it is.
+fn decode_heif(src: &Source, edge: u32) -> Result<DynamicImage> {
+    let mut why = Vec::new();
+    match ffmpeg_still_bytes(src.path) {
+        Ok(bytes) => {
+            // An FFmpeg older than 7.1 returns a single 512 px tile of a tiled image.
+            let got = jpeg_size(&bytes).map(|(w, h)| w.max(h)).unwrap_or(0);
+            let want = src.expect.map(|(w, h)| w.max(h)).unwrap_or(0);
+            let tile_only =
+                want >= 1024 && got.saturating_mul(2) < want && !tools::ffmpeg_info().is_some_and(|i| i.heif_tiles);
+            if tile_only {
+                why.push(format!(
+                    "FFmpeg 只解出了 {got} 像素的局部画面（原图 {want} 像素），版本太旧，请升级到 7.1 或更新"
+                ));
+            } else {
+                match jpeg_bytes(&bytes, edge) {
+                    Ok(img) => return Ok(img),
+                    Err(e) => why.push(format!("{e:#}")),
+                }
+            }
+        }
+        Err(e) => why.push(format!("{e:#}")),
+    }
+    if let Ok(previews) = embedded_previews(src.path) {
+        if let Some(mut img) = pick_preview(&previews, edge, 320) {
+            orient(&mut img, src.orientation);
+            return Ok(img);
+        }
+    }
+    // Live Photo: the video half shows the same moment.
+    if let Some(v) = src.live_video {
+        match ffmpeg_frame(v, edge, false) {
+            Ok(img) => return Ok(img),
+            Err(e) => why.push(format!("实况视频也无法取帧：{e:#}")),
+        }
+    }
+    if let Some(info) = tools::ffmpeg_info().filter(|i| !i.heif_tiles) {
+        why.insert(
+            0,
+            format!(
+                "当前 FFmpeg（{}）太旧，读不了 iPhone 的 HEIC，请升级到 7.1 或更新",
+                info.version
+            ),
+        );
+    }
+    bail!("{}", why.join("；"))
+}
+
+/// Embedded JPEG previews of a RAW (or similar) file, read in one ExifTool call.
+fn embedded_previews(path: &Path) -> Result<Vec<Vec<u8>>> {
+    crate::metadata::with_pooled(|et| et.read_previews(path))
+}
+
+/// The smallest preview that is still at least `edge` on its long side, else the largest.
+/// Previews under `min_long` pixels are ignored.
+fn pick_preview(previews: &[Vec<u8>], edge: u32, min_long: u32) -> Option<DynamicImage> {
+    let mut sized: Vec<(u32, &Vec<u8>)> = previews
+        .iter()
+        .filter(|b| b.len() > 512)
+        .filter_map(|b| jpeg_size(b).map(|(w, h)| (w.max(h), b)))
+        .filter(|(long, _)| *long >= min_long)
+        .collect();
+    sized.sort_by_key(|(long, _)| *long);
+    let enough = sized.iter().position(|(long, _)| *long >= edge);
+    let order: Vec<usize> = match enough {
+        Some(i) => (i..sized.len()).chain((0..i).rev()).collect(),
+        None => (0..sized.len()).rev().collect(),
+    };
+    order.into_iter().find_map(|i| jpeg_bytes(sized[i].1, edge).ok())
+}
+
+/// Run FFmpeg and return what it wrote to stdout. Its error output becomes the error message.
+fn ffmpeg_stdout(args: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
+    let exe = tools::ffmpeg().context("没有找到 FFmpeg（HEIC、视频等格式需要它）")?;
+    let out = tools::quiet_command(&exe)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("无法启动 {}", exe.display()))?;
+    if out.stdout.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .find(|l| !l.starts_with("Error opening output") && !l.starts_with("Conversion failed"))
+            .unwrap_or("没有输出画面");
+        // "[mov,mp4 @ 0x55d0c0ffee00] moov atom not found": the address is noise.
+        let line = match line.split_once("] ") {
+            Some((tag, rest)) if tag.starts_with('[') && tag.contains(" @ ") => rest,
+            _ => line,
+        };
+        let line: String = line.chars().take(240).collect();
+        bail!("FFmpeg 报错：{line}");
+    }
+    Ok(out.stdout)
+}
+
+/// A still image through FFmpeg at its full size; scaling happens here. No `-vf`: FFmpeg
+/// refuses simple filters on images it assembles from tiles (every iPhone HEIC).
+fn ffmpeg_still_bytes(path: &Path) -> Result<Vec<u8>> {
+    let o = std::ffi::OsStr::new;
+    ffmpeg_stdout(&[
+        o("-i"),
+        path.as_os_str(),
+        o("-frames:v"),
+        o("1"),
+        o("-f"),
+        o("image2pipe"),
+        o("-vcodec"),
+        o("mjpeg"),
+        o("-q:v"),
+        o("2"),
+        o("-"),
+    ])
+}
+
+fn ffmpeg_still(path: &Path, edge: u32) -> Result<DynamicImage> {
+    jpeg_bytes(&ffmpeg_still_bytes(path)?, edge)
+}
+
+/// One video frame, scaled by FFmpeg. `seek` grabs a frame one second in to skip black intros.
+fn ffmpeg_frame(path: &Path, edge: u32, seek: bool) -> Result<DynamicImage> {
+    let o = std::ffi::OsStr::new;
+    let edge = edge.min(8192);
+    let scale = format!("scale='min({edge},iw)':'min({edge},ih)':force_original_aspect_ratio=decrease");
+    let mut args = Vec::new();
+    if seek {
+        args.extend([o("-ss"), o("1")]);
+    }
+    args.extend([
+        o("-i"),
+        path.as_os_str(),
+        o("-map"),
+        o("0:v:0"),
+        o("-frames:v"),
+        o("1"),
+        o("-vf"),
+        o(&scale),
+        o("-f"),
+        o("image2pipe"),
+        o("-vcodec"),
+        o("mjpeg"),
+        o("-q:v"),
+        o("3"),
+        o("-"),
+    ]);
+    match ffmpeg_stdout(&args) {
+        Ok(bytes) => jpeg_bytes(&bytes, edge),
+        // Clips shorter than a second have no frame there.
+        Err(_) if seek => ffmpeg_frame(path, edge, false),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,61 +424,4 @@ mod tests {
         assert_eq!(out.dimensions(), (4, 2));
         assert!(out.get_pixel(0, 0).0[0] > out.get_pixel(1, 0).0[0]);
     }
-}
-
-fn exiftool_binary(path: &Path, tag: &str) -> Result<Vec<u8>> {
-    let exe = tools::exiftool().context("ExifTool not found")?;
-    let out = tools::quiet_command(&exe)
-        .args(["-b", "-charset", "filename=utf8", "-api", "WindowsLongPath=1", tag])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    if out.stdout.is_empty() {
-        bail!("no {tag}");
-    }
-    Ok(out.stdout)
-}
-
-/// One frame as an image. `seek` grabs a frame one second in to skip black intros.
-fn ffmpeg_frame(path: &Path, edge: u32, seek: bool) -> Result<DynamicImage> {
-    let exe = tools::ffmpeg().context("FFmpeg not found")?;
-    let mut cmd = tools::quiet_command(&exe);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    if seek {
-        cmd.args(["-ss", "1"]);
-    }
-    let scale = format!("scale='min({edge},iw)':'min({edge},ih)':force_original_aspect_ratio=decrease");
-    let out = cmd
-        .arg("-i")
-        .arg(path)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            &scale,
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "-q:v",
-            "3",
-            "-",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    if out.stdout.is_empty() {
-        if seek {
-            return ffmpeg_frame(path, edge, false);
-        }
-        bail!("ffmpeg produced no frame");
-    }
-    Ok(
-        image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Jpeg).or_else(|_| {
-            image::ImageReader::new(Cursor::new(&out.stdout))
-                .with_guessed_format()?
-                .decode()
-        })?,
-    )
 }

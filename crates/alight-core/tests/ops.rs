@@ -291,3 +291,169 @@ fn eagle_import_matches_by_content() {
     let again = lib.import_eagle(&eagle, false).unwrap();
     assert_eq!(again.notes_applied, 0);
 }
+
+use alight_core::purge::PurgeRequest;
+
+fn purge_all(include_unverified: bool) -> PurgeRequest {
+    PurgeRequest {
+        all: true,
+        include_unverified,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn purge_needs_confirmation_and_deletes_only_quarantined_duplicates() {
+    let f = setup();
+    let b = file_id(&f.lib, "b/dup.png");
+    let q_op = f.lib.plan_quarantine(&[b], true, None).unwrap();
+    f.lib.execute_op(q_op.id).unwrap();
+    let qdir = f.media.join(format!(".alight-quarantine/{}", q_op.id));
+    let qfile = qdir.join("b/dup.png");
+    assert!(qfile.is_file());
+
+    let view = f.lib.quarantine().unwrap();
+    assert_eq!(view.files, 1);
+    assert_eq!(view.batches.len(), 1);
+    assert_eq!(view.batches[0].op_id, Some(q_op.id));
+    assert_eq!(view.batches[0].kind.as_deref(), Some("quarantine"));
+    assert!(view.bytes > 0);
+
+    let plan = f.lib.plan_purge(&purge_all(false)).unwrap();
+    assert_eq!(plan.kind, "purge");
+    assert_eq!(plan.items.len(), 1, "{:?}", plan.problems);
+    assert_eq!(plan.items[0].action, "delete");
+    assert!(plan.items[0].src.ends_with("dup.png"));
+    assert!(!plan.undoable);
+    assert!(qfile.is_file(), "planning must not touch the disk");
+
+    // A plain execute must never delete anything.
+    assert!(f.lib.execute_op(plan.id).is_err());
+    assert!(qfile.is_file());
+
+    let done = f.lib.execute_op_confirmed(plan.id, true).unwrap();
+    assert_eq!(done.status, "done", "{:?}", done.items);
+    assert!(!qfile.exists());
+    assert!(!qdir.exists(), "empty batch folder and its manifest are removed");
+    assert!(!f.media.join(".alight-quarantine").exists());
+    assert!(f.media.join("a/dup.png").is_file(), "the kept copy is untouched");
+    assert!(f.media.join("a/solo.png").is_file());
+
+    let c = f.lib.conn().unwrap();
+    let rows: i64 = c
+        .query_row("SELECT COUNT(*) FROM file WHERE id = ?1", [b], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0, "the index forgets the deleted file");
+    let status: String = c
+        .query_row("SELECT status FROM operation WHERE id = ?1", [q_op.id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "purged");
+    assert!(f.lib.undo_op(q_op.id).is_err(), "nothing left to restore");
+    assert!(f.lib.undo_op(plan.id).is_err(), "a purge cannot be undone");
+    assert!(f.lib.execute_op_confirmed(plan.id, true).is_err(), "a purge runs once");
+    assert_eq!(f.lib.quarantine().unwrap().files, 0);
+    let ops = f.lib.list_ops(10).unwrap();
+    assert!(ops.iter().all(|o| !o.undoable), "{ops:?}");
+}
+
+#[test]
+fn purge_leaves_out_what_may_be_the_last_copy() {
+    let f = setup();
+    let b = file_id(&f.lib, "b/dup.png");
+    let q_op = f.lib.plan_quarantine(&[b], true, None).unwrap();
+    f.lib.execute_op(q_op.id).unwrap();
+    let qfile = f.media.join(format!(".alight-quarantine/{}/b/dup.png", q_op.id));
+    // The copy that was kept disappears behind Alight's back, and a stranger shows up.
+    std::fs::remove_file(f.media.join("a/dup.png")).unwrap();
+    let stray = f.media.join(format!(".alight-quarantine/{}/stray.bin", q_op.id));
+    std::fs::write(&stray, b"not ours").unwrap();
+
+    let plan = f.lib.plan_purge(&purge_all(false)).unwrap();
+    assert!(plan.items.is_empty(), "{:?}", plan.items);
+    assert_eq!(plan.problems.len(), 2, "{:?}", plan.problems);
+    let done = f.lib.execute_op_confirmed(plan.id, true).unwrap();
+    assert_eq!(done.status, "done");
+    assert!(qfile.is_file() && stray.is_file());
+    // Still restorable.
+    let undo = f.lib.undo_op(q_op.id).unwrap();
+    assert_eq!(undo.status, "done", "{:?}", undo.items);
+    assert!(f.media.join("b/dup.png").is_file());
+
+    // With the override the leftover stranger goes, flagged with a warning in the plan.
+    let plan = f.lib.plan_purge(&purge_all(true)).unwrap();
+    assert_eq!(plan.items.len(), 1);
+    assert!(plan.items[0].error.is_some());
+    let done = f.lib.execute_op_confirmed(plan.id, true).unwrap();
+    assert_eq!(done.status, "done", "{:?}", done.items);
+    assert!(!stray.exists());
+    assert!(f.media.join("b/dup.png").is_file());
+}
+
+#[test]
+fn purge_skips_files_changed_after_planning_and_only_named_batches() {
+    let f = setup();
+    let b = file_id(&f.lib, "b/dup.png");
+    let q_op = f.lib.plan_quarantine(&[b], true, None).unwrap();
+    f.lib.execute_op(q_op.id).unwrap();
+    let qfile = f.media.join(format!(".alight-quarantine/{}/b/dup.png", q_op.id));
+
+    let other = f
+        .lib
+        .plan_purge(&PurgeRequest {
+            op_ids: vec![q_op.id + 100],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(other.items.is_empty());
+    assert!(f.lib.plan_purge(&PurgeRequest::default()).is_err(), "nothing selected");
+
+    let plan = f
+        .lib
+        .plan_purge(&PurgeRequest {
+            op_ids: vec![q_op.id],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(plan.items.len(), 1);
+    std::fs::write(&qfile, b"someone put something else here").unwrap();
+    let done = f.lib.execute_op_confirmed(plan.id, true).unwrap();
+    assert_eq!(done.status, "partial");
+    assert_eq!(done.items[0].status, "skipped");
+    assert!(qfile.is_file());
+}
+
+#[test]
+fn purge_after_cross_drive_move_frees_the_original() {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    if std::fs::metadata(other.path()).unwrap().dev() == std::fs::metadata(t.path()).unwrap().dev() {
+        return; // no second filesystem available
+    }
+    let a = t.path().join("a");
+    let b = other.path().join("b");
+    png(&a.join("trip/p.png"), [1, 2, 3]);
+    std::fs::create_dir_all(b.join("sorted")).unwrap();
+    let lib = Library::open(&t.path().join("lib")).unwrap();
+    lib.add_root(&a).unwrap();
+    lib.add_root(&b).unwrap();
+    run(&lib);
+    let asset = asset_of(&lib, file_id(&lib, "trip/p.png"));
+    let mv = lib.plan_move(&[asset], &b.join("sorted"), None).unwrap();
+    lib.execute_op(mv.id).unwrap();
+    let aside = a.join(format!(".alight-quarantine/{}/trip/p.png", mv.id));
+    assert!(aside.is_file());
+
+    let plan = lib.plan_purge(&purge_all(false)).unwrap();
+    assert_eq!(plan.items.len(), 1, "{:?}", plan.problems);
+    let done = lib.execute_op_confirmed(plan.id, true).unwrap();
+    assert_eq!(done.status, "done", "{:?}", done.items);
+    assert!(!aside.exists());
+    assert!(b.join("sorted/p.png").is_file(), "the moved copy stays");
+    assert!(lib.undo_op(mv.id).is_err(), "the original is gone, the move is final");
+    let after = lib.op_view(mv.id).unwrap();
+    assert_eq!(after.status, "purged");
+    assert!(!after.undoable);
+}

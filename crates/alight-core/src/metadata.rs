@@ -140,6 +140,101 @@ impl ExifTool {
     }
 }
 
+impl ExifTool {
+    /// Embedded preview JPEGs (RAW files carry one to three of them), in no particular order.
+    pub fn read_previews(&mut self, file: &Path) -> Result<Vec<Vec<u8>>> {
+        use base64::Engine;
+        let mut args = Self::base_args();
+        args.extend(["-b", "-JpgFromRaw", "-PreviewImage", "-OtherImage", "-ThumbnailImage"].map(String::from));
+        args.push(file.to_string_lossy().into_owned());
+        let Some(v) = parse_array(&self.execute(&args)?).into_iter().next() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for tag in ["JpgFromRaw", "PreviewImage", "OtherImage", "ThumbnailImage"] {
+            if let Some(b64) = v
+                .get(tag)
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix("base64:"))
+            {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                    out.push(bytes);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------- a small pool of ExifTool processes for thumbnail workers ----------
+
+struct Pool {
+    idle: Vec<ExifTool>,
+    live: usize,
+    keep: usize,
+}
+
+/// At most this many ExifTool processes run for previews; further callers wait their turn.
+const POOL_MAX: usize = 8;
+
+static POOL: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool {
+    idle: Vec::new(),
+    live: 0,
+    keep: 2,
+});
+static POOL_FREE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Borrow a long-running ExifTool (starting one costs most of a second on Windows).
+pub fn with_pooled<R>(f: impl FnOnce(&mut ExifTool) -> Result<R>) -> Result<R> {
+    let mut et = {
+        let mut p = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(et) = p.idle.pop() {
+                break et;
+            }
+            if p.live < POOL_MAX {
+                p.live += 1;
+                drop(p);
+                match ExifTool::spawn() {
+                    Ok(et) => break et,
+                    Err(e) => {
+                        POOL.lock().unwrap_or_else(|e| e.into_inner()).live -= 1;
+                        POOL_FREE.notify_one();
+                        return Err(e);
+                    }
+                }
+            }
+            p = POOL_FREE.wait(p).unwrap_or_else(|e| e.into_inner());
+        }
+    };
+    let r = f(&mut et);
+    let mut p = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    // A process that failed may be out of step with its output; let it go.
+    if r.is_ok() && p.idle.len() < p.keep {
+        p.idle.push(et);
+    } else {
+        p.live -= 1;
+        drop(p);
+        drop(et);
+    }
+    POOL_FREE.notify_one();
+    r
+}
+
+/// How many idle processes to keep around: more during a thumbnail pass, few afterwards.
+pub fn set_pool_keep(n: usize) {
+    let extra: Vec<ExifTool> = {
+        let mut p = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        p.keep = n.clamp(1, POOL_MAX);
+        let keep = p.keep;
+        let cut = p.idle.len().saturating_sub(keep);
+        p.live -= cut;
+        p.idle.drain(..cut).collect()
+    };
+    drop(extra);
+    POOL_FREE.notify_all();
+}
+
 impl Drop for ExifTool {
     fn drop(&mut self) {
         let _ = writeln!(self.stdin, "-stay_open\nFalse");
@@ -215,13 +310,27 @@ impl Extracted {
             .or_else(|| f(v, "ImageHeight"))
             .map(|x| x as i64);
         let mut orientation = f(v, "Orientation").map(|x| x as i64);
-        // Videos express rotation in degrees; map 90/270 to EXIF orientations 6/8.
+        let heif = matches!(
+            s(v, "FileType").as_deref(),
+            Some("HEIC" | "HEIF" | "HIF" | "AVIF" | "HEICS" | "HEIFS")
+        );
         if let Some(rot) = f(v, "Rotation") {
-            orientation = match rot as i64 {
-                90 => Some(6),
-                180 => Some(3),
-                270 => Some(8),
-                _ => orientation,
+            orientation = if heif {
+                // HEIF stores a counter-clockwise rotation and viewers ignore the EXIF value.
+                match rot as i64 {
+                    90 => Some(8),
+                    180 => Some(3),
+                    270 => Some(6),
+                    _ => Some(1),
+                }
+            } else {
+                // Videos express rotation in clockwise degrees; map 90/270 to EXIF orientations 6/8.
+                match rot as i64 {
+                    90 => Some(6),
+                    180 => Some(3),
+                    270 => Some(8),
+                    _ => orientation,
+                }
             };
         }
         if width == Some(0) {
@@ -294,5 +403,23 @@ mod tests {
         assert_eq!(none.latitude, None);
         let partial = Extracted::from_numeric(&serde_json::json!({"GPSLatitude": 10.0}));
         assert_eq!(partial.latitude, None);
+    }
+
+    #[test]
+    fn rotation_direction() {
+        let o = |v: Value| Extracted::from_numeric(&v).orientation;
+        // iPhone portrait photo: irot 270 (counter-clockwise) and EXIF 6 agree.
+        assert_eq!(
+            o(serde_json::json!({"FileType": "HEIC", "Rotation": 270, "Orientation": 6})),
+            Some(6)
+        );
+        assert_eq!(o(serde_json::json!({"FileType": "HEIC", "Rotation": 90})), Some(8));
+        // No rotation box: the stale EXIF value must not rotate the picture.
+        assert_eq!(
+            o(serde_json::json!({"FileType": "HEIC", "Rotation": 0, "Orientation": 6})),
+            Some(1)
+        );
+        assert_eq!(o(serde_json::json!({"FileType": "MOV", "Rotation": 90})), Some(6));
+        assert_eq!(o(serde_json::json!({"FileType": "JPEG", "Orientation": 8})), Some(8));
     }
 }

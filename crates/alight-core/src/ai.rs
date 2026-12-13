@@ -981,10 +981,9 @@ impl Library {
             None => None,
         };
         let src = thumbs::Source {
-            path: &path,
-            class,
             proxy: proxy.as_deref(),
             orientation,
+            ..thumbs::Source::new(&path, class)
         };
         match thumbs::render(&src, edge, &out) {
             Ok(_) => Ok(Some(out)),

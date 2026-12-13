@@ -22,6 +22,7 @@ name = "alight-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "blake3",
  "chrono",
  "image",
@@ -49,6 +50,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "futures-util",
  "rusqlite",
  "serde",
  "serde_json",

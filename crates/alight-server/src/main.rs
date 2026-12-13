@@ -1,7 +1,8 @@
 //! Alight local server: JSON API + the web UI.
 //!
 //! Listens on 127.0.0.1 by default. Only the /api/ops endpoints change media
-//! folders, and only through planned, journaled, undoable operations.
+//! folders, and only through planned, journaled operations: moves and quarantine can be
+//! undone; emptying the quarantine (purge) deletes for good and needs an explicit confirmation.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -52,7 +53,9 @@ enum Cmd {
 }
 
 mod ai;
+mod map;
 mod mcp;
+mod media;
 mod organize;
 
 type AppState = Arc<Library>;
@@ -104,11 +107,31 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         Ok(_) => {}
         Err(e) => tracing::error!("could not resume interrupted operations: {e:#}"),
     }
+    if let Ok(s) = lib.conn().and_then(|c| alight_core::playback::MediaSettings::load(&c)) {
+        s.apply_tool_paths();
+    }
     tracing::info!(
         "exiftool: {:?}, ffmpeg: {:?}",
         alight_core::tools::exiftool(),
-        alight_core::tools::ffmpeg()
+        alight_core::tools::ffmpeg_info().map(|i| format!("{} ({})", i.path, i.version))
     );
+    if alight_core::tools::exiftool().is_none() {
+        tracing::warn!("没有找到 ExifTool：读不到拍摄时间和地点。安装：winget install OliverBetz.ExifTool");
+    }
+    match alight_core::tools::ffmpeg_info() {
+        None => tracing::warn!("没有找到 FFmpeg：HEIC 和视频没有缩略图。安装：winget install Gyan.FFmpeg"),
+        Some(i) if !i.heif_tiles => {
+            tracing::warn!(
+                "FFmpeg {} 太旧，读不了 iPhone 的 HEIC。升级：winget upgrade Gyan.FFmpeg",
+                i.version
+            )
+        }
+        _ => {}
+    }
+    // A migration may have asked for earlier thumbnail failures to be retried.
+    if lib.thumb_retry_wanted() && alight_core::tools::ffmpeg().is_some() {
+        spawn_thumbnails(lib.clone());
+    }
 
     let web_dir = args.web.clone().or_else(default_web_dir);
     let api = Router::new()
@@ -130,11 +153,15 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         .route("/api/assets", get(list_assets))
         .route("/api/assets/brief", post(assets_brief))
         .merge(organize::router())
+        .merge(media::router())
+        .merge(map::router())
         .merge(ai::router())
         .merge(mcp::router())
         .route("/api/ops", get(list_ops))
         .route("/api/ops/quarantine-duplicates", post(plan_quarantine))
         .route("/api/ops/move", post(plan_move))
+        .route("/api/ops/purge", post(plan_purge))
+        .route("/api/quarantine", get(quarantine))
         .route("/api/ops/{id}", get(op_view))
         .route("/api/ops/{id}/execute", post(op_execute))
         .route("/api/ops/{id}/undo", post(op_undo))
@@ -250,6 +277,23 @@ fn spawn_pipeline(lib: AppState, only_roots: Option<Vec<i64>>) -> bool {
             Ok(Ok(())) => {}
             Ok(Err(e)) => lib.progress.error(format!("{e:#}")),
             Err(_) => lib.progress.error("索引过程中出现内部错误，请查看日志".into()),
+        }
+        lib.progress.finish();
+    });
+    true
+}
+
+/// Run only the thumbnail stage in the background. Returns whether it started.
+pub(crate) fn spawn_thumbnails(lib: AppState) -> bool {
+    if !lib.progress.try_start() {
+        return false;
+    }
+    std::thread::spawn(move || {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lib.run_thumbnails()));
+        match run {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => lib.progress.error(format!("{e:#}")),
+            Err(_) => lib.progress.error("生成缩略图时出现内部错误，请查看日志".into()),
         }
         lib.progress.finish();
     });
@@ -507,7 +551,7 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
         let asset: Value = c.query_row(
             "SELECT id, kind, taken_at_utc, taken_at_local, tz_offset_min, date_source, date_confidence, width, height,
                     orientation, duration_ms, latitude, longitude, altitude, make, model, lens, rating, favorite,
-                    primary_file_id, thumb_status, iso, f_number, exposure_s, focal_mm, focal_35mm
+                    primary_file_id, thumb_status, iso, f_number, exposure_s, focal_mm, focal_35mm, thumb_error
              FROM asset WHERE id = ?1",
             [id],
             |r| {
@@ -526,6 +570,7 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
                     "iso": r.get::<_, Option<i64>>(21)?, "f_number": r.get::<_, Option<f64>>(22)?,
                     "exposure_s": r.get::<_, Option<f64>>(23)?, "focal_mm": r.get::<_, Option<f64>>(24)?,
                     "focal_35mm": r.get::<_, Option<f64>>(25)?,
+                    "thumb_error": r.get::<_, Option<String>>(26)?,
                 }))
             },
         )?;
@@ -568,6 +613,15 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
                 if f["online"].as_bool() == Some(true) && f["state"] == "present" {
                     f["metadata"] = lib.full_metadata(&c, fid).ok().flatten().unwrap_or(Value::Null);
                 }
+                // Videos: whether the browser can probably play the file itself, and where to get
+                // a version it can (transcoded on first use).
+                let class = f["media_class"].as_str().unwrap_or("");
+                if matches!(class, "video" | "insta_video" | "insta_proxy") {
+                    let ext = f["ext"].as_str().unwrap_or("").to_lowercase();
+                    let guess = alight_core::playback::guess_playable(&ext, &f["metadata"]);
+                    f["playable"] = json!(guess.unwrap_or(true));
+                    f["stream_url"] = json!(format!("/api/files/{fid}/stream"));
+                }
                 f.as_object_mut().map(|o| o.remove("_id"));
                 f
             })
@@ -607,7 +661,10 @@ fn jpeg_file(path: PathBuf) -> Response {
 }
 
 /// Limits on-demand thumbnail rendering so a fast scroll cannot start hundreds of decodes at once.
-static THUMB_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+static THUMB_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    tokio::sync::Semaphore::new((cores * 3 / 4).clamp(4, 16))
+});
 
 async fn asset_thumb(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Response> {
     let _slot = THUMB_SLOTS.acquire().await?;
@@ -620,7 +677,19 @@ async fn asset_thumb(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRes
 
 const BROWSER_IMAGES: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp", "avif"];
 
-async fn asset_view(State(lib): State<AppState>, Path(id): Path<i64>, req: Request) -> ApiResult<Response> {
+#[derive(Deserialize)]
+struct ViewParams {
+    /// "full" = original resolution (for 1:1 viewing) instead of a 2048 px preview.
+    size: Option<String>,
+}
+
+async fn asset_view(
+    State(lib): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<ViewParams>,
+    req: Request,
+) -> ApiResult<Response> {
+    let full = q.size.as_deref() == Some("full");
     let l = lib.clone();
     let direct = blocking(move || {
         let c = l.conn()?;
@@ -641,7 +710,7 @@ async fn asset_view(State(lib): State<AppState>, Path(id): Path<i64>, req: Reque
     if let Some(p) = direct {
         return Ok(ServeFile::new(p).oneshot(req).await?.into_response());
     }
-    let preview = blocking(move || lib.preview(id)).await?;
+    let preview = blocking(move || lib.preview_sized(id, full)).await?;
     Ok(jpeg_file(preview))
 }
 
@@ -714,16 +783,29 @@ async fn duplicates(State(lib): State<AppState>, Query(pg): Query<Paging>) -> Ap
     Ok(Json(v))
 }
 
-async fn map_points(State(lib): State<AppState>, Query(f): Query<Filter>) -> ApiResult<Json<Value>> {
+#[derive(Deserialize)]
+struct PointParams {
+    #[serde(flatten)]
+    filter: Filter,
+    /// "gcj02" shifts the points to match maps made in mainland China (高德).
+    coord: Option<String>,
+}
+
+async fn map_points(State(lib): State<AppState>, Query(q): Query<PointParams>) -> ApiResult<Json<Value>> {
     let v = blocking(move || {
         let c = lib.conn()?;
-        let (w, p) = f.sql();
+        let gcj = q.coord.as_deref() == Some("gcj02");
+        let (w, p) = q.filter.sql();
         let mut st = c.prepare(&format!(
             "SELECT a.id, a.latitude, a.longitude FROM asset a WHERE {w} AND a.latitude IS NOT NULL"
         ))?;
         let rows = st
             .query_map(rusqlite::params_from_iter(p), |r| {
-                Ok(json!([r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?]))
+                let (mut lat, mut lon): (f64, f64) = (r.get(1)?, r.get(2)?);
+                if gcj {
+                    (lat, lon) = map::wgs_to_gcj(lat, lon);
+                }
+                Ok(json!([r.get::<_, i64>(0)?, lat, lon]))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(json!(rows))
@@ -768,8 +850,56 @@ async fn op_view(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<
     Ok(Json(json!(v)))
 }
 
-async fn op_execute(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let v = blocking(move || lib.execute_op(id)).await?;
+#[derive(Deserialize, Default)]
+struct ExecuteReq {
+    /// Required (true) to run a purge, which deletes quarantined files for good.
+    #[serde(default)]
+    confirm_permanent_delete: bool,
+}
+
+async fn op_execute(
+    State(lib): State<AppState>,
+    Path(id): Path<i64>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    let req: ExecuteReq = if body.iter().all(u8::is_ascii_whitespace) {
+        ExecuteReq::default()
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    let v = blocking(move || lib.execute_op_confirmed(id, req.confirm_permanent_delete)).await?;
+    Ok(Json(json!(v)))
+}
+
+async fn quarantine(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || lib.quarantine()).await?;
+    Ok(Json(json!(v)))
+}
+
+#[derive(Deserialize)]
+struct PurgeReq {
+    #[serde(default)]
+    op_ids: Vec<i64>,
+    #[serde(default)]
+    all: bool,
+    /// Also delete files for which no other copy could be confirmed.
+    #[serde(default)]
+    include_unverified: bool,
+    note: Option<String>,
+}
+
+/// Plan emptying the quarantine. Nothing is deleted until the plan is executed with
+/// `confirm_permanent_delete`.
+async fn plan_purge(State(lib): State<AppState>, Json(b): Json<PurgeReq>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        lib.plan_purge(&alight_core::purge::PurgeRequest {
+            op_ids: b.op_ids,
+            all: b.all,
+            include_unverified: b.include_unverified,
+            note: b.note,
+        })
+    })
+    .await?;
     Ok(Json(json!(v)))
 }
 
