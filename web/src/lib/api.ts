@@ -87,7 +87,10 @@ export const api = {
       body: JSON.stringify({ path })
     }),
   removeRoot: (id: number) => req('/api/roots/' + id, { method: 'DELETE' }),
-  scan: () => req<{ started: boolean }>('/api/scan', { method: 'POST' }),
+  scan: (root?: number) => req<{ started: boolean }>('/api/scan' + (root ? `?root=${root}` : ''), { method: 'POST' }),
+  storage: () => req<StorageInfo>('/api/storage'),
+  moveStorage: (path: string) =>
+    req('/api/storage/move', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path }) }),
   cancel: () => req('/api/scan/cancel', { method: 'POST' }),
   duplicates: (offset = 0) => req<any>(`/api/duplicates?offset=${offset}&limit=100`),
   mapPoints: (q = '') => req<[number, number, number][]>(`/api/map/points?${q}`),
@@ -97,6 +100,17 @@ export const api = {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ path, dry_run })
     })
+};
+
+export type StorageInfo = {
+  dir: string;
+  db_bytes: number;
+  cache_bytes: number;
+  cache_files: number;
+  free_bytes: number | null;
+  config_file: string;
+  /** Set after a move: the folder used from the next start. */
+  next_dir: string | null;
 };
 
 export type EagleReport = {
