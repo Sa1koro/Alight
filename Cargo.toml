@@ -25,6 +25,6 @@ tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
 tower = { version = "0.5", features = ["util"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 tempfile = "3"
 rayon = "1"

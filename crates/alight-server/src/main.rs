@@ -34,8 +34,24 @@ struct Args {
     /// Built web UI folder (web/build).
     #[arg(long)]
     web: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
 }
 
+#[derive(clap::Subcommand)]
+enum Cmd {
+    /// MCP over stdio for AI clients that start a local command (e.g. Claude Desktop).
+    /// Relays to the running Alight server; copy the exact command from Alight's AI settings.
+    Mcp {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        url: String,
+        #[arg(long, env = "ALIGHT_TOKEN", default_value = "")]
+        token: String,
+    },
+}
+
+mod ai;
+mod mcp;
 mod organize;
 
 type AppState = Arc<Library>;
@@ -61,14 +77,26 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Sen
     Ok(tokio::task::spawn_blocking(f).await??)
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    if let Some(Cmd::Mcp { url, token }) = &args.cmd {
+        // stdout carries the protocol; logs go to stderr.
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter("warn")
+            .init();
+        return mcp::stdio_bridge(url, token);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let args = Args::parse();
+    tokio::runtime::Runtime::new()?.block_on(serve(args))
+}
+
+async fn serve(args: Args) -> anyhow::Result<()> {
     let lib = Arc::new(Library::open(&args.library)?);
     tracing::info!("library: {}", lib.dir.display());
+    ai::init(&lib, args.listen)?;
     match lib.recover_ops() {
         Ok(ids) if !ids.is_empty() => tracing::warn!("resumed interrupted operations: {ids:?}"),
         Ok(_) => {}
@@ -100,6 +128,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/assets", get(list_assets))
         .route("/api/assets/brief", post(assets_brief))
         .merge(organize::router())
+        .merge(ai::router())
+        .merge(mcp::router())
         .route("/api/ops", get(list_ops))
         .route("/api/ops/quarantine-duplicates", post(plan_quarantine))
         .route("/api/ops/move", post(plan_move))
