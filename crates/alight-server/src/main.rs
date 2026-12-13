@@ -25,9 +25,10 @@ use tower_http::services::{ServeDir, ServeFile};
 #[derive(Parser)]
 #[command(name = "alight-server", about = "Alight local media library server")]
 struct Args {
-    /// Library folder for the database and caches (put it on an SSD).
-    #[arg(long, default_value = "library-data")]
-    library: PathBuf,
+    /// Library folder for the database and caches (put it on an SSD). Default: ALIGHT_LIBRARY,
+    /// then alight.json next to the program, then library-data next to the program.
+    #[arg(long)]
+    library: Option<PathBuf>,
     /// Address to listen on. Keep 127.0.0.1 unless you want LAN access.
     #[arg(long, default_value = "127.0.0.1:7878")]
     listen: SocketAddr,
@@ -94,8 +95,9 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(args: Args) -> anyhow::Result<()> {
-    let lib = Arc::new(Library::open(&args.library)?);
-    tracing::info!("library: {}", lib.dir.display());
+    let (lib_dir, chosen_by) = alight_core::storage::resolve_library_dir(args.library.clone());
+    let lib = Arc::new(Library::open(&lib_dir)?);
+    tracing::info!("library: {} ({chosen_by})", lib.dir.display());
     ai::init(&lib, args.listen)?;
     match lib.recover_ops() {
         Ok(ids) if !ids.is_empty() => tracing::warn!("resumed interrupted operations: {ids:?}"),
@@ -209,8 +211,11 @@ struct AddRoot {
 }
 
 async fn add_root(State(lib): State<AppState>, Json(body): Json<AddRoot>) -> ApiResult<Json<Value>> {
-    let id = blocking(move || lib.add_root(std::path::Path::new(body.path.trim()))).await?;
-    Ok(Json(json!({ "id": id })))
+    let l = lib.clone();
+    let id = blocking(move || l.add_root(std::path::Path::new(body.path.trim()))).await?;
+    // Index the new folder right away; the other folders are not walked again.
+    let scanning = spawn_pipeline(lib, Some(vec![id]));
+    Ok(Json(json!({ "id": id, "scanning": scanning })))
 }
 
 async fn remove_root(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
@@ -218,12 +223,29 @@ async fn remove_root(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRes
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn start_scan(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
-    if !lib.progress.try_start() {
+#[derive(Deserialize)]
+struct ScanParams {
+    /// Only walk this library folder.
+    root: Option<String>,
+}
+
+async fn start_scan(State(lib): State<AppState>, Query(q): Query<ScanParams>) -> ApiResult<Json<Value>> {
+    let only = q.root.as_deref().and_then(|r| r.parse::<i64>().ok()).map(|r| vec![r]);
+    if !spawn_pipeline(lib, only) {
         return Ok(Json(json!({ "started": false, "reason": "already running" })));
     }
+    Ok(Json(json!({ "started": true })))
+}
+
+/// Start indexing in the background unless something is already running. Returns whether it started.
+fn spawn_pipeline(lib: AppState, only_roots: Option<Vec<i64>>) -> bool {
+    if !lib.progress.try_start() {
+        return false;
+    }
     std::thread::spawn(move || {
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lib.run_pipeline()));
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lib.run_pipeline_for(only_roots.as_deref())
+        }));
         match run {
             Ok(Ok(())) => {}
             Ok(Err(e)) => lib.progress.error(format!("{e:#}")),
@@ -231,7 +253,7 @@ async fn start_scan(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
         }
         lib.progress.finish();
     });
-    Ok(Json(json!({ "started": true })))
+    true
 }
 
 async fn cancel_scan(State(lib): State<AppState>) -> Json<Value> {

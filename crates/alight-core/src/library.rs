@@ -193,13 +193,22 @@ impl Library {
 
     /// Run the full read-only indexing pipeline over all online roots.
     pub fn run_pipeline(&self) -> Result<()> {
+        self.run_pipeline_for(None)
+    }
+
+    /// Like `run_pipeline`, but only walks the given library folders (e.g. one just added).
+    /// Later stages only ever touch files that are new or changed, wherever they are.
+    pub fn run_pipeline_for(&self, only_roots: Option<&[i64]>) -> Result<()> {
         let p = &self.progress;
         let mut conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
         let roots: Vec<(i64, i64, String)> = {
             let mut st = conn.prepare("SELECT id, volume_id, rel_path FROM library_root")?;
             let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            rows.collect::<Result<_, _>>()?
+            rows.collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|(id, _, _)| only_roots.is_none_or(|o| o.contains(id)))
+                .collect()
         };
 
         let mut t = std::time::Instant::now();
@@ -788,6 +797,8 @@ impl Library {
         }
         // A stale thumbnail from before a change is still better than nothing while waiting.
         let out = thumbs::cache_path(&self.cache_dir, "thumbs", asset_id);
+        // "ok" with the file gone (cache deleted or library folder moved): make it again.
+        let status = if status == "ok" { "pending".to_string() } else { status };
         if status != "pending" || cloud != 0 {
             return Ok(out.is_file().then_some(out));
         }
@@ -807,7 +818,7 @@ impl Library {
         match self.render_thumb(&src, &out) {
             Ok(rel) => {
                 conn.execute(
-                    "UPDATE asset SET thumb_status = 'ok', thumb_path = ?2 WHERE id = ?1 AND thumb_status = 'pending'",
+                    "UPDATE asset SET thumb_status = 'ok', thumb_path = ?2 WHERE id = ?1 AND thumb_status IN ('pending', 'ok')",
                     params![asset_id, rel],
                 )?;
                 Ok(Some(out))

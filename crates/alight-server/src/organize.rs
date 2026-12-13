@@ -19,6 +19,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/albums/{id}", patch(rename_album).delete(delete_album))
         .route("/api/albums/{id}/assets", post(album_assets))
         .route("/api/import/eagle", post(import_eagle))
+        .route("/api/storage", get(storage))
+        .route("/api/storage/move", post(move_storage))
 }
 
 async fn list_tags(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
@@ -175,4 +177,32 @@ fn yes() -> bool {
 async fn import_eagle(State(lib): State<AppState>, Json(b): Json<EagleBody>) -> ApiResult<Json<Value>> {
     let report = blocking(move || lib.import_eagle(std::path::Path::new(&b.path), b.dry_run)).await?;
     Ok(Json(json!(report)))
+}
+
+/// Where the database and thumbnails live and how much space they use.
+async fn storage(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!(blocking(move || lib.storage_info()).await?)))
+}
+
+#[derive(Deserialize)]
+struct MoveStorage {
+    path: String,
+}
+
+/// Copy the library folder to a new place (e.g. off the C: drive); used after a restart.
+async fn move_storage(State(lib): State<AppState>, Json(b): Json<MoveStorage>) -> ApiResult<Json<Value>> {
+    let dest = std::path::PathBuf::from(b.path.trim());
+    if !dest.is_absolute() {
+        return Err(anyhow::anyhow!("请填写完整路径，例如 D:\\Alight").into());
+    }
+    if !lib.progress.try_start() {
+        return Err(anyhow::anyhow!("正在扫描或执行其他任务，请等它结束后再迁移").into());
+    }
+    std::thread::spawn(move || {
+        if let Err(e) = lib.copy_library_to(&dest) {
+            lib.progress.error(format!("迁移库目录失败：{e:#}"));
+        }
+        lib.progress.finish();
+    });
+    Ok(Json(json!({ "started": true })))
 }
