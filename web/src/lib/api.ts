@@ -227,8 +227,10 @@ export type MapConfig = {
   dark: boolean;
   /** Why the saved source cannot work (missing pack, bad address), if so. */
   problem: string | null;
-  /** host:port of the proxy "follow the system" currently means, or null when there is none. */
+  /** The proxy "follow the system" currently means (host:port, or with a scheme such as socks5://), or null when there is none. */
   system_proxy: string | null;
+  /** A sentence for the user when the system has a proxy setup the server cannot use (a PAC script, no HTTPS entry). */
+  system_proxy_note?: string | null;
   presets: MapPreset[];
   offline: MapOffline[];
   offline_dir: string;
@@ -327,6 +329,19 @@ export type OpSummary = Omit<OpView, 'items' | 'problems' | 'total_bytes'> & {
   undoable?: boolean;
 };
 
+/** Counts for one operation, cheap enough to ask for every second while it runs. */
+export type OpProgress = {
+  id: number;
+  kind: string;
+  status: string;
+  files: number;
+  done: number;
+  failed: number;
+  skipped: number;
+  bytes: number;
+  bytes_done: number;
+};
+
 const post = <T>(url: string, body?: unknown) =>
   req<T>(url, {
     method: 'POST',
@@ -339,6 +354,7 @@ export const ops = {
   planMove: (asset_ids: number[], dest: string, note?: string) => post<OpView>('/api/ops/move', { asset_ids, dest, note }),
   list: () => req<OpSummary[]>('/api/ops'),
   get: (id: number) => req<OpView>(`/api/ops/${id}`),
+  progress: (id: number) => req<OpProgress>(`/api/ops/${id}/progress`),
   execute: (id: number) => post<OpView>(`/api/ops/${id}/execute`),
   undo: (id: number) => post<OpView>(`/api/ops/${id}/undo`),
   discard: (id: number) => post(`/api/ops/${id}/discard`),

@@ -202,7 +202,13 @@
         <p class="muted small">填代理软件里显示的本地监听地址和端口。下载地图的是栖光后台，不是浏览器，所以只开浏览器代理不会生效。</p>
       {:else if proxyMode === 'system'}
         <p class="muted small">
-          {#if cfg.system_proxy}现在检测到的系统代理是 <span class="mono">{cfg.system_proxy}</span>。{:else}现在没有检测到系统代理，等同于直接连接。{/if}
+          {#if cfg.system_proxy}
+            现在检测到的系统代理是 <span class="mono">{cfg.system_proxy}</span>。
+          {:else if cfg.system_proxy_note}
+            <span class="warn">{cfg.system_proxy_note}。</span>
+          {:else}
+            现在没有检测到系统代理，等同于直接连接。
+          {/if}
           代理软件如果没有接管 Windows 的系统代理（例如只开了浏览器插件或分应用代理），请改用“指定代理”，填它的本地端口。
         </p>
       {/if}

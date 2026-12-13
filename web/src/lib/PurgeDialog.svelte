@@ -100,6 +100,19 @@
   /** After a run that broke off, what the journal's item states mean for a file that is still listed. */
   const whyKept: Record<string, string> = { planned: '还没轮到就中断了', in_progress: '删除到一半时中断，文件可能已经不在了' };
 
+  /** How many files of the operation are dealt with by now; null when the server did not say. */
+  let hasProgress = true;
+  async function counted(id: number): Promise<number | null> {
+    if (hasProgress) {
+      const p = await ops.progress(id).catch(() => null);
+      if (typeof p?.done === 'number') return p.done + p.failed + (p.skipped ?? 0);
+      // A server from before that endpoint existed: its operation list carries the same counts.
+      hasProgress = false;
+    }
+    const me = await ops.list().then((l) => l.find((o) => o.id === id), () => undefined);
+    return me ? me.done + me.failed : null;
+  }
+
   async function run() {
     if (!canRun || !plan) return;
     const id = plan.id;
@@ -113,9 +126,9 @@
     const show = (v: OpView) => {
       if (alive) plan = { ...v, problems };
     };
-    // Progress is read from the operation list (a few numbers) rather than the whole journal:
-    // one batch can hold tens of thousands of files. One request at a time, and never so often
-    // that asking takes a real share of the server's time.
+    // Progress is a few numbers from the server, not the whole journal: one batch can hold tens of
+    // thousands of files. One request at a time, and never so often that asking takes a real share
+    // of the server's time.
     let over = false;
     (async () => {
       let pause = 1000;
@@ -123,9 +136,9 @@
         await sleep(pause);
         if (over || !alive) break;
         const t0 = performance.now();
-        const me = await ops.list().then((l) => l.find((o) => o.id === id), () => undefined);
+        const n = await counted(id);
         pause = Math.max(1000, (performance.now() - t0) * 5);
-        if (me && !over) finished = Math.min(total, me.done + me.failed);
+        if (n !== null && !over) finished = Math.min(total, n);
       }
     })();
     try {
@@ -168,7 +181,20 @@
       // and nobody is deleting any more. Only a lost connection leaves a run that is worth following.
       if (v.status === 'running' && !refused) {
         finished = settledCount(v);
-        await sleep(1500);
+        // Wait on the light counts until the run is over; the full journal is read again only then.
+        let quiet = 0;
+        while (alive && detached) {
+          await sleep(1500);
+          const p = await ops.progress(id).catch(() => null);
+          if (typeof p?.done !== 'number') {
+            // No counts (an older server, or no answer): after a few tries, back to the full read above.
+            if (++quiet >= 3) break;
+            continue;
+          }
+          quiet = 0;
+          finished = p.done + p.failed + (p.skipped ?? 0);
+          if (p.status !== 'running') break;
+        }
         continue;
       }
       if (v.status === 'planned') {
