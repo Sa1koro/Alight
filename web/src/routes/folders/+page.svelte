@@ -36,7 +36,7 @@
   let error = $state('');
   let ready = $state(false);
   const selection = new Selection();
-  let sheet = $state<'tags' | 'album' | 'move' | 'more' | null>(null);
+  let sheet = $state<'tags' | 'album' | 'move' | 'more' | 'ai' | null>(null);
   let menu = $state<{ id: number; x: number; y: number } | null>(null);
   let bar: SelectionBar | undefined = $state();
   let scroller = $state<HTMLDivElement>();
