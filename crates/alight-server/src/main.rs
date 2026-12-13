@@ -57,6 +57,7 @@ mod map;
 mod mcp;
 mod media;
 mod organize;
+mod proxy;
 
 type AppState = Arc<Library>;
 
@@ -163,6 +164,7 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         .route("/api/ops/purge", post(plan_purge))
         .route("/api/quarantine", get(quarantine))
         .route("/api/ops/{id}", get(op_view))
+        .route("/api/ops/{id}/progress", get(op_progress))
         .route("/api/ops/{id}/execute", post(op_execute))
         .route("/api/ops/{id}/undo", post(op_undo))
         .route("/api/ops/{id}/discard", post(op_discard))
@@ -847,6 +849,12 @@ async fn list_ops(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
 
 async fn op_view(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     let v = blocking(move || lib.op_view(id)).await?;
+    Ok(Json(json!(v)))
+}
+
+/// Counts only, for polling while an operation runs.
+async fn op_progress(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || lib.op_progress(id)).await?;
     Ok(Json(json!(v)))
 }
 

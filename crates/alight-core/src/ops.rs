@@ -79,6 +79,20 @@ pub struct OpSummary {
     pub undoable: bool,
 }
 
+/// Counts for one operation, cheap enough to poll while it runs.
+#[derive(Serialize, Debug, Clone)]
+pub struct OpProgress {
+    pub id: i64,
+    pub kind: String,
+    pub status: String,
+    pub files: i64,
+    pub done: i64,
+    pub failed: i64,
+    pub skipped: i64,
+    pub bytes: i64,
+    pub bytes_done: i64,
+}
+
 /// An operation can be undone when it is finished and some of its files are still where it put them.
 fn undoable(kind: &str, status: &str, done_items: i64) -> bool {
     !matches!(kind, "undo" | "purge") && matches!(status, "done" | "partial") && done_items > 0
@@ -627,6 +641,35 @@ impl Library {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// How far one operation is. Reads only that operation's rows.
+    pub fn op_progress(&self, op: i64) -> Result<OpProgress> {
+        let conn = self.conn()?;
+        let (kind, status): (String, String) =
+            conn.query_row("SELECT kind, status FROM operation WHERE id = ?1", [op], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(status = 'done'), 0), COALESCE(SUM(status = 'failed'), 0),
+                    COALESCE(SUM(status = 'skipped'), 0), COALESCE(SUM(size), 0),
+                    COALESCE(SUM(CASE WHEN status = 'done' THEN size END), 0)
+             FROM operation_item WHERE operation_id = ?1",
+            [op],
+            |r| {
+                Ok(OpProgress {
+                    id: op,
+                    kind,
+                    status,
+                    files: r.get(0)?,
+                    done: r.get(1)?,
+                    failed: r.get(2)?,
+                    skipped: r.get(3)?,
+                    bytes: r.get(4)?,
+                    bytes_done: r.get(5)?,
+                })
+            },
+        )?)
+    }
+
     /// Drop a plan that was never executed.
     pub fn discard_op(&self, op: i64) -> Result<()> {
         let conn = self.conn()?;
@@ -677,7 +720,15 @@ impl Library {
                 bail!("这次清理已经开始过，请重新建立清理计划");
             }
             conn.execute("UPDATE operation SET status = 'running' WHERE id = ?1", [op])?;
-            self.execute_purge(&mut conn, &mounts, op)?;
+            if let Err(e) = self.execute_purge(&mut conn, &mounts, op) {
+                // Never leave a purge "running": record what was deleted, keep the rest in quarantine.
+                drop(conn);
+                if let Err(e2) = self.close_interrupted_purge(op, "清理中途出错，这个文件没有删除") {
+                    // Still marked running; `recover_ops` closes it at the next start.
+                    tracing::error!("could not close purge {op} after an error: {e2:#}");
+                }
+                return Err(e.context("清理中途出错，已经停下；没有删除的文件仍在隔离区，可以重新建立清理计划"));
+            }
             let failed: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM operation_item WHERE operation_id = ?1 AND status != 'done'",
                 [op],
@@ -1045,7 +1096,7 @@ impl Library {
         for (id, kind) in running {
             if kind == "purge" {
                 // Permanent deletion never continues without the user asking again.
-                self.close_interrupted_purge(id)?;
+                self.close_interrupted_purge(id, "程序中断，这个文件没有删除")?;
             } else {
                 self.execute_op(id)?;
             }
