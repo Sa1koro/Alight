@@ -339,7 +339,7 @@
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .chip { border-radius: 999px; padding: 5px 12px; }
   .chip.small { font-size: 12px; padding: 3px 10px; }
-  .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text, #fff); }
   .actions { display: grid; gap: 8px; padding-top: 4px; }
   .wide { width: 100%; padding: 10px; font-weight: 600; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; }

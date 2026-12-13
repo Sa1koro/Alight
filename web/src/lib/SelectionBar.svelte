@@ -19,6 +19,8 @@
   import ListChecks from '@lucide/svelte/icons/list-checks';
   import Ellipsis from '@lucide/svelte/icons/ellipsis';
   import HeartOff from '@lucide/svelte/icons/heart-off';
+  import Sparkles from '@lucide/svelte/icons/sparkles';
+  import SendToAi from './ai/SendToAi.svelte';
 
   let {
     selection,
@@ -32,7 +34,7 @@
     /** Data changed (favourite, tags, files moved): reload what is on screen. */
     onchanged?: (kind: 'meta' | 'files') => void;
     /** Open action sheet; bindable so a context menu can open one. */
-    sheet?: 'tags' | 'album' | 'move' | 'more' | null;
+    sheet?: 'tags' | 'album' | 'move' | 'more' | 'ai' | null;
   } = $props();
 
   let plan = $state<OpView | null>(null);
@@ -80,6 +82,7 @@
       <button class="ghost" onclick={() => favorite(true)} title="收藏"><Heart size={17} />收藏</button>
       <button class="ghost" onclick={() => (sheet = 'tags')}><Tag size={17} />标签</button>
       <button class="ghost" onclick={() => (sheet = 'album')}><BookImage size={17} />加入相册</button>
+      <button class="ghost" onclick={() => (sheet = 'ai')} title="写文案、回忆录，或让 AI 更了解你"><Sparkles size={17} />发送给 AI</button>
       <button class="primary" onclick={() => (sheet = 'move')}><FolderInput size={17} />移动到文件夹…</button>
       <button class="icon" onclick={() => (sheet = 'more')} title="更多"><Ellipsis size={18} /></button>
     {/if}
@@ -89,6 +92,7 @@
       <button onclick={() => favorite(true)}><Heart size={22} /><span>收藏</span></button>
       <button onclick={() => (sheet = 'tags')}><Tag size={22} /><span>标签</span></button>
       <button onclick={() => (sheet = 'album')}><BookImage size={22} /><span>相册</span></button>
+      <button onclick={() => (sheet = 'ai')}><Sparkles size={22} /><span>AI</span></button>
       <button onclick={() => (sheet = 'move')}><FolderInput size={22} /><span>移动</span></button>
       <button onclick={() => (sheet = 'more')}><Ellipsis size={22} /><span>更多</span></button>
     </div>
@@ -101,6 +105,8 @@
   <AlbumSheet ids={selection.list()} onclose={(changed) => ((sheet = null), changed && onchanged?.('meta'))} />
 {:else if sheet === 'move'}
   <MoveDialog ids={selection.list()} onclose={() => (sheet = null)} onplan={(p) => ((sheet = null), (plan = p))} />
+{:else if sheet === 'ai'}
+  <SendToAi ids={selection.list()} onclose={(created) => ((sheet = null), created && selection.clear())} />
 {:else if sheet === 'more'}
   <Sheet title="更多操作" onclose={() => (sheet = null)} width={420}>
     <div class="menu">
