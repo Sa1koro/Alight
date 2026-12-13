@@ -8,8 +8,10 @@
 //! - only regular files inside a `.alight-quarantine/<batch>/` folder of an added library
 //!   folder are ever deleted, and only if they are unchanged since the plan was made;
 //! - by default a file is left out unless another copy of it can be confirmed on a connected
-//!   drive right now (the kept duplicate, the moved copy, or the restored original);
-//! - an interrupted purge is not resumed on its own after a restart.
+//!   drive right now (the kept duplicate, the moved copy, or the restored original), and that
+//!   is checked again for each file just before it is deleted, so an old plan cannot delete
+//!   what has become the last copy in the meantime;
+//! - a purge that is interrupted or hits an error is closed, never resumed on its own.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -256,6 +258,10 @@ impl Library {
 
         let mut out = Vec::new();
         for (name, mut acc) in batches {
+            // A batch whose files were all put back (undo) leaves only its manifest: nothing to show.
+            if acc.files == 0 {
+                continue;
+            }
             let op_id = name.parse::<i64>().ok();
             type OpRow = (String, String, Option<String>, String);
             let op: Option<OpRow> = match op_id {
@@ -287,6 +293,7 @@ impl Library {
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.name.cmp(&a.name)));
         let volumes = per_vol
             .into_iter()
+            .filter(|(_, (files, _))| *files > 0)
             .map(|(vid, (files, bytes))| VolumeUse {
                 label: label_of(vid),
                 mount: mounts.get(&vid).map(|m| m.display().to_string()),
@@ -309,7 +316,7 @@ impl Library {
         conn: &Connection,
         mounts: &HashMap<i64, PathBuf>,
         vid: i64,
-        f: &QFile,
+        rel: &str,
     ) -> Result<(Option<i64>, Check)> {
         let present_copy = |file_id: Option<i64>, fallback: Option<(i64, String)>, size: i64| -> Result<Check> {
             let row: Option<(i64, String, String)> = match file_id {
@@ -338,15 +345,24 @@ impl Library {
             })
         };
 
+        // The file in quarantine, to tell whether it still is what an operation put there.
+        let here = mounts.get(&vid).map(|m| paths::join(m, rel));
+        const REPLACED: &str = "这个文件放进隔离区之后被改动过，无法确认别处还有相同的一份";
+
         // 1. A duplicate that was quarantined: an identical file must still be in the library.
-        let row: Option<(i64, Option<String>)> = conn
+        let row: Option<(i64, Option<String>, i64, String)> = conn
             .query_row(
-                "SELECT id, content_hash FROM file WHERE volume_id = ?1 AND rel_path = ?2 AND state = 'quarantined'",
-                params![vid, f.rel],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT id, content_hash, size, mtime FROM file
+                 WHERE volume_id = ?1 AND rel_path = ?2 AND state = 'quarantined'",
+                params![vid, rel],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        if let Some((id, hash)) = row {
+        if let Some((id, hash, size, mtime)) = row {
+            // Its fingerprint in the index only says something while the file itself is untouched.
+            if !here.as_ref().is_some_and(|p| ops::unchanged(p, size, &mtime).is_none()) {
+                return Ok((Some(id), Check::Unverified(REPLACED.into())));
+            }
             let Some(hash) = hash else {
                 return Ok((
                     Some(id),
@@ -386,11 +402,14 @@ impl Library {
             .query_row(
                 "SELECT file_id, dst_volume_id, dst_rel, size FROM operation_item
                  WHERE volume_id = ?1 AND aside_rel = ?2 AND action = 'copy' AND status = 'done'",
-                params![vid, f.rel],
+                params![vid, rel],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
         if let Some((file_id, dvid, drel, size)) = copy {
+            if !here.as_ref().is_some_and(|p| on_disk_with_size(p, size)) {
+                return Ok((None, Check::Unverified(REPLACED.into())));
+            }
             return Ok((None, present_copy(file_id, dvid.map(|v| (v, drel)), size)?));
         }
 
@@ -399,11 +418,14 @@ impl Library {
             .query_row(
                 "SELECT file_id, volume_id, dst_rel, size FROM operation_item
                  WHERE dst_volume_id = ?1 AND aside_dst_rel = ?2 AND action = 'uncopy' AND status = 'done'",
-                params![vid, f.rel],
+                params![vid, rel],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
         if let Some((file_id, ovid, orel, size)) = uncopy {
+            if !here.as_ref().is_some_and(|p| on_disk_with_size(p, size)) {
+                return Ok((None, Check::Unverified(REPLACED.into())));
+            }
             return Ok((None, present_copy(file_id, ovid.map(|v| (v, orel)), size)?));
         }
 
@@ -458,7 +480,7 @@ impl Library {
                 });
             }
             for f in d.files {
-                let (file_id, check) = self.purge_check(&conn, &mounts, d.volume_id, &f)?;
+                let (file_id, check) = self.purge_check(&conn, &mounts, d.volume_id, &f.rel)?;
                 match check {
                     Check::Verified => chosen.push((d.volume_id, f, file_id, None)),
                     Check::Unverified(why) if req.include_unverified => {
@@ -505,10 +527,11 @@ impl Library {
 
     /// Delete the files of a confirmed purge plan. Called by `execute_op` only.
     pub(crate) fn execute_purge(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>, op: i64) -> Result<()> {
-        type Row = (i64, Option<i64>, i64, String, i64, String, String);
+        type Row = (i64, Option<i64>, i64, String, i64, String, String, Option<String>);
         let items: Vec<Row> = {
+            // `error` of a planned item is the warning it was planned with (see `plan_purge`).
             let mut st = conn.prepare(
-                "SELECT id, file_id, volume_id, src_rel, size, mtime, status FROM operation_item
+                "SELECT id, file_id, volume_id, src_rel, size, mtime, status, error FROM operation_item
                  WHERE operation_id = ?1 AND action = 'delete' AND status IN ('planned', 'in_progress') ORDER BY seq",
             )?;
             let rows = st.query_map([op], |r| {
@@ -520,12 +543,25 @@ impl Library {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             })?;
             rows.collect::<Result<_, _>>()?
         };
-        for (item, file_id, vid, rel, size, mtime, status) in items {
-            let outcome = purge_one(conn, mounts.get(&vid), item, &rel, size, &mtime, &status);
+        for (item, file_id, vid, rel, size, mtime, status, warning) in items {
+            // The plan may be old. A file that was planned because another copy existed is only
+            // deleted if that is still true now; one the user chose to delete without a confirmed
+            // copy (`include_unverified`, it carries a warning) is deleted as planned.
+            let still_safe = || -> Result<Option<String>> {
+                if warning.is_some() {
+                    return Ok(None);
+                }
+                Ok(match self.purge_check(conn, mounts, vid, &rel)?.1 {
+                    Check::Verified => None,
+                    Check::Unverified(why) => Some(format!("建立计划之后情况变了，没有删除：{why}")),
+                })
+            };
+            let outcome = purge_one(conn, mounts.get(&vid), item, &rel, size, &mtime, &status, &still_safe);
             let (st, err): (&str, Option<String>) = match outcome {
                 Ok(None) => ("done", None),
                 Ok(Some(skip)) => ("skipped", Some(skip)),
@@ -601,9 +637,10 @@ impl Library {
         Ok(())
     }
 
-    /// A purge that was cut short (crash, power loss) is closed, not continued: files that were
-    /// already deleted are recorded, the rest stay in quarantine until the user asks again.
-    pub(crate) fn close_interrupted_purge(&self, op: i64) -> Result<()> {
+    /// A purge that was cut short (crash, power loss, an error part way) is closed, not continued:
+    /// files that were already deleted are recorded, the rest stay in quarantine until the user
+    /// asks again. `why` is stored with every file that was not deleted.
+    pub(crate) fn close_interrupted_purge(&self, op: i64, why: &str) -> Result<()> {
         let mut conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
         type Row = (i64, Option<i64>, i64, String);
@@ -637,9 +674,9 @@ impl Library {
             }
         }
         conn.execute(
-            "UPDATE operation_item SET status = 'skipped', error = '程序中断，这个文件没有删除'
+            "UPDATE operation_item SET status = 'skipped', error = ?2
              WHERE operation_id = ?1 AND status IN ('planned', 'in_progress')",
-            [op],
+            params![op, why],
         )?;
         conn.execute(
             "UPDATE operation SET status = 'partial', finished_at = ?2 WHERE id = ?1",
@@ -650,6 +687,8 @@ impl Library {
 }
 
 /// Delete one planned file. Ok(None) = deleted (or already gone), Ok(Some(reason)) = left alone.
+/// `still_safe` is asked last, right before the deletion, and returns a reason to leave the file.
+#[allow(clippy::too_many_arguments)]
 fn purge_one(
     conn: &Connection,
     mount: Option<&PathBuf>,
@@ -658,6 +697,7 @@ fn purge_one(
     size: i64,
     mtime: &str,
     status: &str,
+    still_safe: &dyn Fn() -> Result<Option<String>>,
 ) -> Result<Option<String>> {
     let Some(mount) = mount else {
         bail!("硬盘没有连接");
@@ -679,6 +719,9 @@ fn purge_one(
         if let Some(why) = ops::unchanged(&path, size, mtime) {
             return Ok(Some(why));
         }
+    }
+    if let Some(why) = still_safe()? {
+        return Ok(Some(why));
     }
     ops::journal(conn, item, "in_progress")?;
     if let Err(e) = std::fs::remove_file(&path) {

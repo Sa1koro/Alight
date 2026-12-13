@@ -19,6 +19,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::proxy::{self, Route};
 use crate::{blocking, ApiResult, AppState};
 
 pub fn router() -> Router<AppState> {
@@ -226,11 +227,12 @@ fn tile_url(src: &Source, key: &str, z: u8, x: u32, y: u32) -> String {
         .replace("{r}", "")
 }
 
-fn agent(proxy: &str) -> Result<ureq::Agent> {
-    static AGENTS: Mutex<Option<HashMap<String, ureq::Agent>>> = Mutex::new(None);
+/// One agent (connection pool) per way out; see `proxy::route` for which one a request takes.
+fn agent(route: &Route) -> Result<ureq::Agent> {
+    static AGENTS: Mutex<Option<HashMap<Route, ureq::Agent>>> = Mutex::new(None);
     let mut g = AGENTS.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
-    if let Some(a) = map.get(proxy) {
+    if let Some(a) = map.get(route) {
         return Ok(a.clone());
     }
     let mut b = ureq::Agent::config_builder()
@@ -248,19 +250,19 @@ fn agent(proxy: &str) -> Result<ureq::Agent> {
                 .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         );
-    match proxy.trim() {
-        // The default follows HTTPS_PROXY / ALL_PROXY and, on Windows, the system proxy setting.
-        "" => {}
-        "direct" => b = b.proxy(None),
-        p => {
-            b = b.proxy(Some(
-                ureq::Proxy::new(p).map_err(|e| anyhow::anyhow!("代理地址无效：{e}"))?,
-            ))
-        }
+    match route {
+        // ureq's default: the proxy environment variables.
+        Route::Env => {}
+        Route::Direct => b = b.proxy(None),
+        Route::Proxy(p) => b = b.proxy(Some(parse_proxy(p)?)),
     }
     let a: ureq::Agent = b.build().into();
-    map.insert(proxy.to_string(), a.clone());
+    map.insert(route.clone(), a.clone());
     Ok(a)
+}
+
+fn parse_proxy(p: &str) -> Result<ureq::Proxy> {
+    ureq::Proxy::new(p).map_err(|e| anyhow::anyhow!("代理地址无效：{e}"))
 }
 
 fn image_type(bytes: &[u8]) -> Option<&'static str> {
@@ -275,7 +277,7 @@ fn image_type(bytes: &[u8]) -> Option<&'static str> {
 
 fn download(src: &Source, s: &MapSettings, z: u8, x: u32, y: u32) -> Result<Vec<u8>> {
     let url = tile_url(src, s.key.trim(), z, x, y);
-    let mut resp = agent(&s.proxy)?
+    let mut resp = agent(&proxy::route(&s.proxy, &url))?
         .get(&url)
         .call()
         .map_err(|e| anyhow::anyhow!("连接地图服务器失败：{e}"))?;
@@ -585,7 +587,7 @@ fn config_json(lib: &Library) -> Result<Value> {
     }
     let (tiles, bytes) = dir_usage(&tiles_dir(lib));
     // Shown so the user can see what "follow the system" means right now (without any password).
-    let system_proxy = ureq::Proxy::try_from_env().map(|p| format!("{}:{}", p.host(), p.port()));
+    let (system_proxy, system_proxy_note) = proxy::system_info();
     Ok(json!({
         "source": s.source,
         "url_template": s.url_template,
@@ -600,6 +602,7 @@ fn config_json(lib: &Library) -> Result<Value> {
         "problem": problem,
         "tile_url": "/api/map/tiles/{z}/{x}/{y}",
         "system_proxy": system_proxy,
+        "system_proxy_note": system_proxy_note,
         "presets": PRESETS.iter().map(|p| json!({
             "id": p.id, "name": p.name, "attribution": p.attribution, "max_zoom": p.max_zoom,
             "coord": p.coord, "kind": p.kind, "dark": p.dark, "needs_key": false,
@@ -655,7 +658,10 @@ fn validate(lib: &Library, s: &MapSettings) -> Result<()> {
             resolve(s)?;
         }
     }
-    agent(&s.proxy)?;
+    let p = s.proxy.trim();
+    if !p.is_empty() && p != "direct" {
+        parse_proxy(&proxy::normalize(p))?;
+    }
     Ok(())
 }
 

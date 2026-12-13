@@ -457,3 +457,105 @@ fn purge_after_cross_drive_move_frees_the_original() {
     assert_eq!(after.status, "purged");
     assert!(!after.undoable);
 }
+
+#[test]
+fn purge_checks_the_other_copy_again_when_it_runs() {
+    let f = setup();
+    let b = file_id(&f.lib, "b/dup.png");
+    let q_op = f.lib.plan_quarantine(&[b], true, None).unwrap();
+    f.lib.execute_op(q_op.id).unwrap();
+    let qfile = f.media.join(format!(".alight-quarantine/{}/b/dup.png", q_op.id));
+
+    let plan = f.lib.plan_purge(&purge_all(false)).unwrap();
+    assert_eq!(plan.items.len(), 1, "{:?}", plan.problems);
+    assert!(plan.items[0].error.is_none());
+    // The plan sits there, and meanwhile the copy that was kept disappears.
+    std::fs::remove_file(f.media.join("a/dup.png")).unwrap();
+
+    let done = f.lib.execute_op_confirmed(plan.id, true).unwrap();
+    assert_eq!(done.status, "partial", "{:?}", done.items);
+    assert_eq!(done.items[0].status, "skipped");
+    assert!(done.items[0].error.as_deref().unwrap().contains("建立计划之后"));
+    assert!(qfile.is_file(), "what is now the last copy stays");
+    let p = f.lib.op_progress(plan.id).unwrap();
+    assert_eq!((p.files, p.done, p.skipped, p.bytes_done), (1, 0, 1, 0));
+    assert_eq!(p.status, "partial");
+
+    // Still restorable.
+    let undo = f.lib.undo_op(q_op.id).unwrap();
+    assert_eq!(undo.status, "done", "{:?}", undo.items);
+    assert!(f.media.join("b/dup.png").is_file());
+    // The batch folder that only holds its manifest now is not listed.
+    assert!(f.media.join(format!(".alight-quarantine/{}", q_op.id)).is_dir());
+    let view = f.lib.quarantine().unwrap();
+    assert!(view.batches.is_empty(), "{:?}", view.batches);
+    assert!(view.volumes.is_empty(), "{:?}", view.volumes);
+}
+
+#[test]
+fn purge_does_not_trust_a_quarantined_file_that_was_replaced() {
+    let f = setup();
+    let b = file_id(&f.lib, "b/dup.png");
+    let q_op = f.lib.plan_quarantine(&[b], true, None).unwrap();
+    f.lib.execute_op(q_op.id).unwrap();
+    let qfile = f.media.join(format!(".alight-quarantine/{}/b/dup.png", q_op.id));
+    // Something else now sits under the quarantined name; the kept copy says nothing about it.
+    std::fs::write(&qfile, b"someone put something else here").unwrap();
+
+    let plan = f.lib.plan_purge(&purge_all(false)).unwrap();
+    assert!(plan.items.is_empty(), "{:?}", plan.items);
+    assert_eq!(plan.problems.len(), 1, "{:?}", plan.problems);
+    f.lib.execute_op_confirmed(plan.id, true).unwrap();
+    assert!(qfile.is_file());
+}
+
+#[test]
+fn purge_that_hits_an_error_is_closed_and_can_be_planned_again() {
+    let f = setup();
+    png(&f.media.join("c/dup.png"), [255, 0, 0]);
+    run(&f.lib);
+    let ids = [file_id(&f.lib, "b/dup.png"), file_id(&f.lib, "c/dup.png")];
+    let q_op = f.lib.plan_quarantine(&ids, true, None).unwrap();
+    assert_eq!(f.lib.execute_op(q_op.id).unwrap().status, "done");
+    let qb = f.media.join(format!(".alight-quarantine/{}/b/dup.png", q_op.id));
+    let qc = f.media.join(format!(".alight-quarantine/{}/c/dup.png", q_op.id));
+
+    let plan = f.lib.plan_purge(&purge_all(false)).unwrap();
+    assert_eq!(plan.items.len(), 2, "{:?}", plan.problems);
+    // The second file changes after planning, and writing down "skipped" for it fails
+    // (stands in for a full disk or a locked database in the middle of a purge).
+    std::fs::write(&qc, b"changed").unwrap();
+    let c = f.lib.conn().unwrap();
+    c.execute_batch(
+        "CREATE TRIGGER boom BEFORE UPDATE ON operation_item
+         WHEN NEW.status = 'skipped' AND NEW.error NOT LIKE '清理中途出错%'
+         BEGIN SELECT RAISE(FAIL, 'boom'); END;",
+    )
+    .unwrap();
+    let err = f.lib.execute_op_confirmed(plan.id, true).unwrap_err();
+    assert!(format!("{err:#}").contains("boom"), "{err:#}");
+    c.execute_batch("DROP TRIGGER boom").unwrap();
+
+    // Not stuck in "running": the deleted file is recorded, the other one is left alone.
+    let view = f.lib.op_view(plan.id).unwrap();
+    assert_eq!(view.status, "partial");
+    let states: Vec<&str> = view.items.iter().map(|i| i.status.as_str()).collect();
+    assert_eq!(states, ["done", "skipped"], "{:?}", view.items);
+    assert!(!qb.exists() && qc.is_file());
+    assert!(f.lib.execute_op_confirmed(plan.id, true).is_err(), "a purge runs once");
+    assert!(f.lib.recover_ops().unwrap().is_empty(), "nothing left to recover");
+    let left: i64 = c
+        .query_row("SELECT COUNT(*) FROM file WHERE state = 'quarantined'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(left, 1);
+
+    // A fresh plan works; the changed file is reported, not deleted.
+    let again = f.lib.plan_purge(&purge_all(false)).unwrap();
+    assert!(again.items.is_empty(), "{:?}", again.items);
+    assert_eq!(again.problems.len(), 1, "{:?}", again.problems);
+    assert_eq!(f.lib.execute_op_confirmed(again.id, true).unwrap().status, "done");
+    assert!(qc.is_file());
+    assert!(f.media.join("a/dup.png").is_file());
+}
