@@ -37,6 +37,9 @@
     onclose(changed);
   }
   const copies = $derived(view.items.filter((i) => i.action === 'copy').length);
+  const isPurge = $derived(view.kind === 'purge');
+  // The server says whether anything is left to put back; older servers do not, so fall back to the status.
+  const canUndo = $derived(view.undoable ?? ((view.status === 'done' || view.status === 'partial') && view.kind !== 'undo'));
   const progress = $derived(view.items.filter((i) => i.status !== 'planned' && i.status !== 'in_progress').length);
   const counts = $derived(
     view.items.reduce((m, i) => ((m[i.status] = (m[i.status] ?? 0) + 1), m), {} as Record<string, number>)
@@ -44,7 +47,13 @@
 </script>
 
 <Sheet title="{opKindLabel[view.kind] ?? view.kind} · {opStatusLabel[view.status] ?? view.status}" onclose={() => (view.status === 'planned' ? cancel() : onclose(changed))} dismissable={!busy} width={860}>
-  {#if view.status === 'planned'}
+  {#if isPurge && view.status === 'planned'}
+    <!-- Deleting for good is only ever confirmed on the quarantine page, from a plan made at that moment. -->
+    <p class="lead">
+      这是一份还没有执行的隔离区清理计划，列出了当时打算永久删除的 <b>{view.items.length.toLocaleString()}</b> 个文件（{fmtBytes(view.total_bytes)}）。
+      为了安全，旧计划不会在这里直接执行：请到“隔离区”重新清点并确认。
+    </p>
+  {:else if view.status === 'planned'}
     <p class="lead">
       将处理 <b>{view.items.length.toLocaleString()}</b> 个文件，共 <b>{fmtBytes(view.total_bytes)}</b>。确认之前硬盘上什么都不会改动。
       {#if view.kind === 'quarantine'}文件会移进所在素材文件夹里的 <code>.alight-quarantine</code> 隔离区，不会被删除，随时可以撤销。{/if}
@@ -54,7 +63,9 @@
   {:else}
     <p class="lead">
       {#each Object.entries(counts) as [k, n], i}{i ? '，' : ''}{itemStatusLabel[k] ?? k} {n}{/each}。
-      {#if view.status === 'done' || view.status === 'partial'}可以在「操作记录」里撤销。{/if}
+      {#if isPurge}这些文件已经永久删除，不能撤销。
+      {:else if view.status === 'purged'}这一批放进隔离区的文件后来已被永久删除，不能再撤销。
+      {:else if canUndo}可以在「操作记录」里撤销。{/if}
     </p>
   {/if}
 
@@ -79,7 +90,9 @@
       {#each view.items.slice(0, shown) as it (it.seq)}
         <li>
           <div class="mono src">{it.src}</div>
-          <div class="mono muted dst"><ArrowRight size={12} /> {#if it.action && it.action !== 'rename'}<span class="act">{actionLabel[it.action] ?? it.action}</span>{/if}{it.dst}</div>
+          {#if it.dst}
+            <div class="mono muted dst"><ArrowRight size={12} /> {#if it.action && it.action !== 'rename'}<span class="act">{actionLabel[it.action] ?? it.action}</span>{/if}{it.dst}</div>
+          {/if}
           {#if view.status !== 'planned'}
             <span class="st st-{it.status}">{itemStatusLabel[it.status] ?? it.status}</span>
             {#if it.error}<span class="warn small">{it.error}</span>{/if}
@@ -95,13 +108,16 @@
   {#if error}<p class="bad">{error}</p>{/if}
 
   {#snippet footer()}
-    {#if view.status === 'planned'}
+    {#if isPurge && view.status === 'planned'}
+      <button onclick={cancel}>取消这份计划</button>
+      <a class="btn primary" href="/quarantine" onclick={cancel}>去隔离区</a>
+    {:else if view.status === 'planned'}
       <button onclick={cancel} disabled={busy}>取消</button>
       <button class="primary" onclick={() => run(() => ops.execute(view.id))} disabled={busy || !view.items.length}>
         {busy ? '执行中…' : '确认执行'}
       </button>
     {:else}
-      {#if (view.status === 'done' || view.status === 'partial') && view.kind !== 'undo'}
+      {#if canUndo}
         <button onclick={() => run(() => ops.undo(view.id))} disabled={busy}>撤销</button>
       {/if}
       <button class="primary" onclick={() => onclose(changed)}>完成</button>
@@ -118,6 +134,7 @@
   .problems summary { cursor: pointer; }
   .st { font-size: 11px; padding: 1px 7px; border-radius: 5px; background: var(--panel-2); margin-right: 6px; display: inline-block; margin-top: 4px; }
   .st-done { background: var(--good); color: #000; } .st-failed { background: var(--bad); color: #fff; } .st-skipped { background: var(--warn); color: #000; }
+  a.btn { display: inline-flex; align-items: center; height: 38px; padding: 0 16px; border-radius: 10px; text-decoration: none; background: var(--accent); color: var(--accent-text); font-weight: 600; }
   .act { font-family: var(--font); font-size: 11px; color: var(--accent); background: var(--accent-soft); padding: 0 6px; border-radius: 4px; margin-right: 4px; flex: none; }
   .prog { height: 6px; border-radius: 6px; background: var(--panel-3); overflow: hidden; margin: 6px 0 4px; }
   .prog span { display: block; height: 100%; background: var(--accent); transition: width .4s; }

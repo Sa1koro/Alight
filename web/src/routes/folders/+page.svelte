@@ -15,7 +15,7 @@
   import FolderIcon from '@lucide/svelte/icons/folder';
   import HardDrive from '@lucide/svelte/icons/hard-drive';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
 
   const PAGE = 400;
 
@@ -40,6 +40,10 @@
   let menu = $state<{ id: number; x: number; y: number } | null>(null);
   let bar: SelectionBar | undefined = $state();
   let scroller = $state<HTMLDivElement>();
+  let gallery = $state<Gallery>();
+  /** "Show in folder" from a photo's details: /folders?vol=..&dir=..&focus=<asset id>. */
+  const focus = $derived(Number(page.url.searchParams.get('focus')) || null);
+  let focusDone = '';
 
   const baseQuery = $derived(filterQuery({ ...filter.f, dir: undefined }));
   const listQuery = (offset: number) =>
@@ -84,22 +88,50 @@
         }));
         if (scroller) scroller.scrollTop = 0;
         ready = true;
+        revealFocus(my);
       } catch (e) {
         if (my === gen) error = String(e);
       }
     })();
   });
 
-  const loading = new Set<number>();
-  async function need(si: number) {
-    if (loading.has(si) || sections[si]?.items) return;
-    loading.add(si);
+  const loading = new Map<number, Promise<void>>();
+  function need(si: number): Promise<void> {
+    if (sections[si]?.items) return Promise.resolve();
+    const running = loading.get(si);
+    if (running) return running;
     const my = gen;
-    try {
-      const res = await api.list(listQuery(si * PAGE));
-      if (my === gen) sections = sections.with(si, { ...sections[si], items: res.items });
-    } finally {
-      loading.delete(si);
+    const job = (async () => {
+      try {
+        const res = await api.list(listQuery(si * PAGE));
+        if (my === gen) sections = sections.with(si, { ...sections[si], items: res.items });
+      } finally {
+        loading.delete(si);
+      }
+    })();
+    loading.set(si, job);
+    return job;
+  }
+
+  // Same folder, another photo: nothing reloads, so reveal from here.
+  $effect(() => {
+    focus;
+    if (ready) untrack(() => revealFocus(gen));
+  });
+  /** Scroll to the photo we came from and flash it. Big folders load page by page until it turns up. */
+  async function revealFocus(my: number) {
+    const f = untrack(() => focus);
+    const key = `${vol}:${dir}:${f}`;
+    if (!f || focusDone === key) return;
+    focusDone = key;
+    for (let i = 0; i < sections.length && i < 25; i++) {
+      await need(i).catch(() => {});
+      if (my !== gen) return;
+      if (sections[i]?.items?.some((a) => a.id === f)) {
+        await tick();
+        gallery?.reveal({ id: f });
+        return;
+      }
     }
   }
 
@@ -131,6 +163,7 @@
 </script>
 
 <Gallery
+  bind:this={gallery}
   {sections}
   groupByDay={false}
   sectionHeader={false}

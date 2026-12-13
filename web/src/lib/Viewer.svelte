@@ -1,17 +1,25 @@
 <script lang="ts">
-  // Full-screen viewer. Touch: swipe left/right to browse, swipe down to close, swipe up for info,
-  // pinch or double-tap to zoom, tap to hide the controls. Mouse/keyboard: arrows, wheel zoom at the
-  // cursor, drag to pan, double-click, I / S / 0-5 / F / Esc.
-  import { goto } from '$app/navigation';
-  import { api, org, viewUrl, thumbUrl, fileUrl, fmtBytes, fmtDuration, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo } from './api';
-  import { viewer, closeViewer, step, neighbour } from './viewer-state.svelte';
+  // Full-screen viewer.
+  // Touch: swipe left/right to browse, swipe down to close, swipe up for info, pinch or double-tap to
+  // zoom, tap to hide the controls. Mouse / keyboard: arrows, wheel zoom at the cursor, drag to pan,
+  // double-click for 100%, Z / X for the zoom modes, I / S / 0-5 / F / T / Esc.
+  //
+  // The picture is laid out from its pixel size rather than by CSS fitting, and zooming changes the
+  // element's real size instead of a transform scale, so it stays sharp at any zoom in every browser.
+  import { untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
+  import { api, org, viewUrl, viewFullUrl, thumbUrl, fileUrl, fmtBytes, fmtDuration, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
+  import { viewer, closeViewer, leaveViewer, step, neighbour } from './viewer-state.svelte';
+  import { filter } from './filter.svelte';
+  import { chrome } from './chrome.svelte';
   import { live } from './live.svelte';
-  import { ui, save, copyText, toast } from './ui.svelte';
+  import { ui, copyText, toast } from './ui.svelte';
   import TagSheet from './TagSheet.svelte';
   import AlbumSheet from './AlbumSheet.svelte';
   import Sheet from './Sheet.svelte';
   import X from '@lucide/svelte/icons/x';
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
+  import ArrowUpRight from '@lucide/svelte/icons/arrow-up-right';
   import ChevronLeft from '@lucide/svelte/icons/chevron-left';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import Heart from '@lucide/svelte/icons/heart';
@@ -29,7 +37,19 @@
   import BookImage from '@lucide/svelte/icons/book-image';
   import Maximize from '@lucide/svelte/icons/maximize';
   import Plus from '@lucide/svelte/icons/plus';
+  import Minus from '@lucide/svelte/icons/minus';
+  import Lock from '@lucide/svelte/icons/lock';
+  import LockOpen from '@lucide/svelte/icons/lock-open';
+  import ImageOff from '@lucide/svelte/icons/image-off';
+  import VideoOff from '@lucide/svelte/icons/video-off';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import RotateCw from '@lucide/svelte/icons/rotate-cw';
   import HardDriveDownload from '@lucide/svelte/icons/hard-drive-download';
+
+  type Size = { w: number; h: number };
+  type View = { s: number; x: number; y: number };
+  /** fit = whole picture; fill = cover the screen and scroll along the long side; one = 1 image pixel per screen pixel. */
+  type Mode = 'fit' | 'fill' | 'one' | 'free';
 
   let detail = $state<AssetDetail | null>(null);
   let error = $state('');
@@ -39,33 +59,32 @@
   let chromeOn = $state(true);
   let sheet = $state<'tags' | 'album' | 'more' | null>(null);
   let notes = $state('');
+  // Per picture: load state of the full image, and what we know about its shape so far.
   let fullOk = $state(false);
+  let fade = $state(false);
+  let imgErr = $state(false);
+  let retry = $state(0);
+  let phSize = $state<Size | null>(null);
+  let vidSize = $state<Size | null>(null);
+  /** Original-resolution version, fetched when the normal view is a reduced preview and the zoom needs more. */
+  let hi = $state<'none' | 'loading' | 'ok' | 'failed'>('none');
+  // Video playback steps down one level each time the browser cannot play what it got:
+  //   0  the original file as it is (H.264, and HEVC / VP9 / AV1 where the browser has them);
+  //   1  the server's stream: repacked or converted as the server sees fit, playable while it is being made;
+  //   2  the stream forced to a real H.264 re-encode.
+  type Vid = { level: 0 | 1 | 2 | null; failed: boolean; n: number; status: StreamStatus | null; ready: boolean };
+  const VID0: Vid = { level: null, failed: false, n: 0, status: null, ready: false };
+  let vid = $state<Vid>({ ...VID0 });
+  let liveStep = $state(0);
+  let phErr = $state(false);
+  let videoEl = $state<HTMLVideoElement>();
+  let born = 0;
+  /** Pixel size of the pictures loaded so far (as the browser shows them, i.e. after EXIF rotation). */
+  const natOf = new SvelteMap<number, Size>();
 
   const id = $derived(viewer.id!);
   const prevId = $derived(viewer.id !== null ? neighbour(-1) : null);
   const nextId = $derived(viewer.id !== null ? neighbour(1) : null);
-
-  $effect(() => {
-    const cur = viewer.id;
-    if (cur === null) return;
-    detail = null;
-    error = '';
-    playLive = false;
-    showRaw = null;
-    fullOk = false;
-    resetZoom(false);
-    api
-      .asset(cur)
-      .then((d) => {
-        if (viewer.id === cur) {
-          detail = d;
-          notes = (d.asset.notes as string) ?? '';
-        }
-      })
-      .catch((e) => (error = String(e)));
-    // Warm the cache for the neighbours.
-    for (const n of [neighbour(1), neighbour(-1)]) if (n !== null) new Image().src = viewUrl(n);
-  });
 
   const a = $derived(detail?.asset);
   const files = $derived(detail?.files ?? []);
@@ -73,14 +92,20 @@
   const liveVideo = $derived(files.find((f) => f.role === 'live_video'));
   const proxy = $derived(files.find((f) => f.role === 'proxy'));
   const isMotion = $derived(!!primary && ['video', 'insta_video', 'insta_proxy'].includes(primary.media_class));
+  const offline = $derived(!!primary && !primary.online);
+  const zoomable = $derived(!isMotion && !offline && !error && !imgErr);
 
   function close() {
     if (viewer.dirty) live.tick++;
     closeViewer();
   }
   function go(d: number) {
-    if (zoom.s > 1.01) resetZoom(false);
     step(d);
+  }
+  /** Leave for another page (and let it refresh if something was edited here). */
+  function leave(target: string) {
+    if (viewer.dirty) live.tick++;
+    leaveViewer(target);
   }
 
   // ---- organising ----
@@ -124,19 +149,6 @@
     const d = await api.asset(cur).catch(() => null);
     if (d && viewer.id === cur) detail = d;
   }
-  function showFolder(f: FileInfo) {
-    if (f.volume_id === undefined || f.rel_path === undefined) return;
-    const dir = f.rel_path.includes('/') ? f.rel_path.slice(0, f.rel_path.lastIndexOf('/')) : '';
-    const target = `/folders?vol=${f.volume_id}&dir=${encodeURIComponent(dir)}&focus=${id}`;
-    close();
-    setTimeout(() => goto(target), 30);
-  }
-  function showMap() {
-    if (!a || a.latitude === null) return;
-    const target = `/map?lat=${a.latitude}&lon=${a.longitude}&focus=${a.id}`;
-    close();
-    setTimeout(() => goto(target), 30);
-  }
   function download(f: FileInfo) {
     const el = document.createElement('a');
     el.href = fileUrl(f.id);
@@ -144,111 +156,496 @@
     el.click();
   }
 
-  // ---- zoom / pan ----
-  let zoom = $state({ s: 1, x: 0, y: 0 });
-  let animate = $state(true);
+  // ---- jumping from the details to related photos ----
+  const day = $derived((a?.taken_at_local as string | null | undefined)?.slice(0, 10) || null);
+  function showFolder(f: FileInfo) {
+    if (f.volume_id === undefined || f.rel_path === undefined) return;
+    const dir = f.rel_path.includes('/') ? f.rel_path.slice(0, f.rel_path.lastIndexOf('/')) : '';
+    leave(`/folders?vol=${f.volume_id}&dir=${encodeURIComponent(dir)}&focus=${id}`);
+  }
+  function showMap() {
+    if (!a || a.latitude === null || a.latitude === undefined) return;
+    leave(`/map?lat=${a.latitude}&lon=${a.longitude}&focus=${a.id}`);
+  }
+  /** That day in the full timeline, with this photo highlighted. */
+  function showDay() {
+    if (day) leave(`/?day=${day}&focus=${id}`);
+  }
+  /** Everything taken with the same camera or lens. */
+  function showSame(key: 'model' | 'lens', value: string) {
+    filter.f = { [key]: [value] };
+    leave('/');
+  }
+  function showTag(t: { id: number }) {
+    filter.f = { tag: [String(t.id)] };
+    leave('/');
+  }
+  function showAlbum(al: { id: number; name: string }) {
+    chrome.albumName = al.name;
+    filter.f = { album: String(al.id) };
+    leave('/');
+  }
+
+  // ---- geometry ----
   let stage = $state<HTMLDivElement>();
   let stageW = $state(1);
   let stageH = $state(1);
-  let imgEl = $state<HTMLImageElement>();
-  function resetZoom(anim = true) {
-    animate = anim;
-    zoom = { s: 1, x: 0, y: 0 };
+  /** "Fit" never blows a small picture up beyond this many CSS pixels per image pixel. */
+  const MAX_UPSCALE = 2;
+  const dpr = () => window.devicePixelRatio || 1;
+  const clampN = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+  // Size from the index, turned the way the picture is displayed.
+  const metaSize = $derived.by<Size | null>(() => {
+    if (!a?.width || !a?.height) return null;
+    return a.orientation >= 5 && a.orientation <= 8 ? { w: a.height, h: a.width } : { w: a.width, h: a.height };
+  });
+  const fullSize = $derived(natOf.get(id) ?? null);
+  const shape = $derived<Size | null>(isMotion ? (vidSize ?? metaSize) : (fullSize ?? metaSize ?? phSize));
+  /** What is loaded is a reduced preview of a larger original (RAW, HEIC, TIFF...). */
+  const reduced = $derived(!isMotion && !!fullSize && !!metaSize && fullSize.w * 1.02 < metaSize.w);
+  /** Width in real image pixels that "100%" refers to; null until it is known. */
+  const pixW = $derived.by(() => {
+    if (isMotion) return null;
+    if (reduced) return hi === 'failed' ? fullSize!.w : metaSize!.w;
+    return fullSize?.w ?? metaSize?.w ?? null;
+  });
+  function fitBox(sh: Size | null, px: number | null): Size {
+    if (!sh || stageW < 2 || stageH < 2) return { w: stageW, h: stageH };
+    const ar = sh.w / sh.h;
+    let w = Math.min(stageW, stageH * ar);
+    if (px) w = Math.min(w, px * MAX_UPSCALE);
+    return { w, h: w / ar };
   }
-  // Fitted size of the current image at scale 1.
-  function fitted() {
-    const nw = imgEl?.naturalWidth || a?.width || stageW;
-    const nh = imgEl?.naturalHeight || a?.height || stageH;
-    const k = Math.min(stageW / nw, stageH / nh);
-    return { w: nw * k, h: nh * k };
+  /** The picture at "fit": whole picture visible. Every zoom scale is relative to this box. */
+  const fit = $derived(fitBox(shape, pixW));
+  const s100 = $derived(pixW ? pixW / dpr() / fit.w : null);
+  /** Long screenshots, comics: at "fit" they are an unreadable sliver. */
+  const long = $derived(!!shape && shape.h / shape.w >= 3);
+  /**
+   * "Fill": cover the stage and move along the side that overflows. A long picture stops at a
+   * comfortable reading width instead of being blown up across a wide screen.
+   */
+  const sFill = $derived.by(() => {
+    const cover = Math.max(stageW / fit.w, stageH / fit.h);
+    return long && s100 ? Math.min(cover, Math.max(1, s100 * 1.25)) : cover;
+  });
+  const sMin = $derived(Math.min(1, s100 ?? 1));
+  const sMax = $derived(Math.max(8, (s100 ?? 1) * 4, sFill));
+
+  // ---- zoom / pan ----
+  let mode = $state<Mode>('fit');
+  let freeS = $state(1);
+  /** Offset of the picture's centre from the stage centre; clamped when used, so it may hold TOP. */
+  let pan = $state({ x: 0, y: 0 });
+  const TOP = 1e7;
+  /** Pinch in progress: let the picture go past its limits, it springs back on release. */
+  let loose = $state(false);
+  let tween = $state<View | null>(null);
+  let lock = $state(localStorage.getItem('alight.zoomLock') === 'true');
+  /** The picture is still on its automatic starting view; the first zoom or pan ends that. */
+  let auto = $state(true);
+
+  const scaleOf = (m: Mode) => (!zoomable || m === 'fit' ? 1 : m === 'fill' ? sFill : m === 'one' ? (s100 ?? 1) : freeS);
+  function limits(s: number) {
+    return { mx: Math.max(0, (fit.w * s - stageW) / 2), my: Math.max(0, (fit.h * s - stageH) / 2) };
   }
-  function clamp(z: { s: number; x: number; y: number }) {
-    const f = fitted();
-    const mx = Math.max(0, (f.w * z.s - stageW) / 2);
-    const my = Math.max(0, (f.h * z.s - stageH) / 2);
-    return { s: z.s, x: Math.min(mx, Math.max(-mx, z.x)), y: Math.min(my, Math.max(-my, z.y)) };
+  function clampPan(p: { x: number; y: number }, s: number) {
+    const { mx, my } = limits(s);
+    return { x: clampN(p.x, -mx, mx), y: clampN(p.y, -my, my) };
   }
-  /** Zoom to scale s keeping the stage point (px, py) (relative to centre) fixed. */
-  function zoomAt(s: number, px: number, py: number, anim = false) {
-    s = Math.min(8, Math.max(1, s));
-    const k = s / zoom.s;
-    animate = anim;
-    zoom = clamp({ s, x: px - (px - zoom.x) * k, y: py - (py - zoom.y) * k });
+  const target = $derived.by<View>(() => {
+    const s = scaleOf(mode);
+    return loose ? { s, x: pan.x, y: pan.y } : { s, ...clampPan(pan, s) };
+  });
+  const view = $derived(tween ?? target);
+  /** Position and size on screen, snapped to device pixels so a 1:1 view is exactly 1:1. */
+  const box = $derived.by(() => {
+    const d = dpr();
+    const snap = (v: number) => Math.round(v * d) / d;
+    const w = snap(fit.w * view.s);
+    const h = snap(fit.h * view.s);
+    return { w, h, x: snap((stageW - w) / 2 + view.x), y: snap((stageH - h) / 2 + view.y) };
+  });
+  const pct = $derived(s100 ? Math.round((view.s / s100) * 100) : null);
+  const canPan = $derived(fit.w * target.s > stageW + 1 || fit.h * target.s > stageH + 1);
+
+  let raf = 0;
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function stopTween() {
+    cancelAnimationFrame(raf);
+    tween = null;
+  }
+  /** Animate from where the picture is now to the current target. */
+  function glide(from: View, ms = 200) {
+    cancelAnimationFrame(raf);
+    if (calm || ms <= 0) return void (tween = null);
+    const t0 = performance.now();
+    tween = from;
+    const frame = (now: number) => {
+      const t = Math.min(1, (now - t0) / ms);
+      if (t >= 1) return void (tween = null);
+      const e = 1 - (1 - t) ** 3;
+      const to = target;
+      // Scale moves geometrically; position follows the scale, so the point under the cursor stays put.
+      const s = from.s * (to.s / from.s) ** e;
+      const u = Math.abs(to.s - from.s) > 1e-6 ? (s - from.s) / (to.s - from.s) : e;
+      tween = { s, x: from.x + (to.x - from.x) * u, y: from.y + (to.y - from.y) * u };
+      raf = requestAnimationFrame(frame);
+    };
+    raf = requestAnimationFrame(frame);
+  }
+  function setView(m: Mode, s: number, p: { x: number; y: number }, anim: boolean | number = false) {
+    const from = { ...view };
+    auto = false;
+    mode = m;
+    if (m === 'free') freeS = s;
+    pan = p;
+    if (anim) glide(from, anim === true ? 200 : anim);
+    else stopTween();
+  }
+  /** Zoom to scale `to`, keeping the stage point (px, py), measured from the centre, where it is. */
+  function zoomAt(to: number, px: number, py: number, anim: boolean | number = false) {
+    if (!zoomable) return;
+    const cur = target;
+    let s = clampN(to, sMin, sMax);
+    // A step that would cross "fit" or 100% stops exactly there.
+    if (s100 && Math.abs(s100 - 1) > 0.02 && (cur.s - s100) * (s - s100) < 0) s = s100;
+    if ((cur.s - 1) * (s - 1) < 0) s = 1;
+    if (Math.abs(s - 1) < 0.01) return setView('fit', 1, { x: 0, y: 0 }, anim);
+    const k = s / cur.s;
+    const m: Mode = s100 && Math.abs(s / s100 - 1) < 0.01 ? 'one' : 'free';
+    setView(m, s, { x: px - (px - cur.x) * k, y: py - (py - cur.y) * k }, anim);
+  }
+  function setMode(m: 'fit' | 'fill' | 'one', at?: { x: number; y: number }, anim: boolean | number = true) {
+    if (!zoomable) return;
+    if (m === 'fit') return setView('fit', 1, { x: 0, y: 0 }, anim);
+    // Long pictures start at the top, panoramas in the middle.
+    if (m === 'fill') return setView('fill', sFill, { x: 0, y: TOP }, anim);
+    if (!s100) return;
+    const cur = target;
+    const p = at ?? { x: 0, y: 0 };
+    const k = s100 / cur.s;
+    setView('one', s100, { x: p.x - (p.x - cur.x) * k, y: p.y - (p.y - cur.y) * k }, anim);
+  }
+  function scrollBy(dx: number, dy: number, anim: boolean | number = 160) {
+    setView(mode, target.s, { x: target.x - dx, y: target.y - dy }, anim);
+  }
+  function toggleLock() {
+    lock = !lock;
+    localStorage.setItem('alight.zoomLock', String(lock));
+    toast(lock ? '已锁定缩放：切换照片时保持当前的缩放方式' : '已取消锁定：每张照片都从“适应”开始');
   }
   function rel(cx: number, cy: number) {
     const r = stage!.getBoundingClientRect();
     return { x: cx - r.left - r.width / 2, y: cy - r.top - r.height / 2 };
   }
   function onwheel(e: WheelEvent) {
-    if (isMotion) return;
+    if (!zoomable || (e.target as HTMLElement).closest('.zoombar')) return;
     e.preventDefault();
+    const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? stageH : 1;
+    let dx = e.deltaX * unit;
+    let dy = e.deltaY * unit;
     const p = rel(e.clientX, e.clientY);
-    zoomAt(zoom.s * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0025)), p.x, p.y);
+    // Trackpad pinch arrives as Ctrl + wheel.
+    if (e.ctrlKey || e.metaKey) return zoomAt(target.s * Math.exp(-dy * 0.01), p.x, p.y);
+    if (e.shiftKey && !dx) [dx, dy] = [dy, 0];
+    const { mx, my } = limits(target.s);
+    const notch = Math.abs(dx) + Math.abs(dy) >= 50;
+    if (mode === 'fill') {
+      // Reading mode: the wheel moves along the picture; a panorama scrolls sideways.
+      if (!my && mx && !dx) [dx, dy] = [dy, 0];
+      return scrollBy(dx, dy, notch ? 140 : false);
+    }
+    if (Math.abs(dx) > Math.abs(dy)) return void (mx && scrollBy(dx, 0, false));
+    zoomAt(target.s * Math.exp(-dy * 0.0025), p.x, p.y, notch ? 120 : false);
+    poke();
   }
-  function toggleZoom(cx: number, cy: number) {
+  function toggleZoom(cx: number, cy: number, touch: boolean) {
+    if (!zoomable) return;
+    if (mode !== 'fit') return setMode('fit');
     const p = rel(cx, cy);
-    if (zoom.s > 1.01) resetZoom();
-    else zoomAt(2.5, p.x * 1, p.y * 1, true);
+    // Mouse: straight to real pixels when that is a magnification; otherwise a fixed step.
+    if (!touch && s100 && s100 > 1.15) setMode('one', p);
+    else zoomAt(touch ? 2.5 : 2, p.x, p.y, true);
   }
+
+  // Very tall pictures (long screenshots, comics) open filling the width from the top: fitted whole
+  // they are an unreadable sliver. Decided once per picture, when its size is known.
+  $effect(() => {
+    if (!auto || !zoomable || !shape || !s100) return;
+    const read = long && sFill >= 1.5;
+    untrack(() => {
+      auto = false;
+      if (read && !lock && mode === 'fit') {
+        mode = 'fill';
+        pan = { x: 0, y: TOP };
+      }
+    });
+  });
+
+  // Fetch the original resolution once a reduced preview is shown larger than its own pixels.
+  $effect(() => {
+    if (!reduced || hi !== 'none' || !fullSize) return;
+    if (fit.w * view.s * dpr() > fullSize.w * 1.15) untrack(() => loadHi(id));
+  });
+  function loadHi(cur: number) {
+    hi = 'loading';
+    const im = new Image();
+    im.onload = () => {
+      if (viewer.id !== cur) return;
+      hi = im.naturalWidth > (natOf.get(cur)?.w ?? 0) * 1.02 ? 'ok' : 'failed';
+    };
+    im.onerror = () => viewer.id === cur && (hi = 'failed');
+    im.src = viewFullUrl(cur);
+  }
+  const src = $derived(hi === 'ok' ? viewFullUrl(id) : viewUrl(id) + (retry ? `?r=${retry}` : ''));
+  function fullLoaded(e: Event) {
+    const im = e.currentTarget as HTMLImageElement;
+    const cur = id;
+    if (!im.src.includes('size=full')) natOf.set(cur, { w: im.naturalWidth, h: im.naturalHeight });
+    const done = () => {
+      if (viewer.id !== cur || fullOk) return;
+      fade = performance.now() - born > 150;
+      fullOk = true;
+    };
+    // Wait for the decode, so the thumbnail underneath stays until the picture can really be painted.
+    if (im.decode) im.decode().then(done, done);
+    else done();
+  }
+  function phLoaded(e: Event) {
+    const im = e.currentTarget as HTMLImageElement;
+    phSize = { w: im.naturalWidth, h: im.naturalHeight };
+  }
+  function sideLoaded(nid: number, e: Event) {
+    const im = e.currentTarget as HTMLImageElement;
+    natOf.set(nid, { w: im.naturalWidth, h: im.naturalHeight });
+  }
+
+  // ---- video: originals the browser cannot play fall back to the server's converted stream ----
+  const motionFile = $derived(isMotion ? (proxy ?? primary) : undefined);
+  const level = $derived(vid.level ?? (motionFile?.playable === false && motionFile.stream_url ? 1 : 0));
+  const useStream = $derived(level > 0 && !!motionFile?.stream_url);
+  // Safari (and every browser on iOS) only plays a file it can request in ranges, which a stream that is
+  // still being written is not: there the player waits for the finished conversion.
+  const wholeFileOnly = typeof navigator !== 'undefined' && /apple/i.test(navigator.vendor ?? '');
+  const waitingForFile = $derived(useStream && wholeFileOnly && !vid.ready && !vid.failed);
+  const videoSrc = $derived.by(() => {
+    const f = motionFile;
+    if (!f) return '';
+    if (!useStream) return fileUrl(f.id);
+    if (waitingForFile) return '';
+    const q = [level === 2 ? 'force=1' : '', vid.n ? `r=${vid.n}` : ''].filter(Boolean).join('&');
+    return f.stream_url! + (q ? `?${q}` : '');
+  });
+  async function videoError() {
+    const f = motionFile;
+    const cur = id;
+    if (!f || vid.failed) return;
+    if (!f.stream_url || level === 2) {
+      vid.failed = true;
+      return;
+    }
+    let next: 1 | 2 = 2;
+    if (level === 0) {
+      next = 1;
+      // When the server finds the original fine as it is, its stream is the same file again: skip that step.
+      try {
+        const st = await api.streamStatus(f.stream_url, { start: true });
+        if (st.state === 'direct') next = 2;
+      } catch {}
+      if (viewer.id !== cur) return;
+    }
+    vid = { ...vid, level: next, status: null, ready: false };
+  }
+  function videoMeta(e: Event) {
+    const v = e.currentTarget as HTMLVideoElement;
+    if (v.videoWidth) vidSize = { w: v.videoWidth, h: v.videoHeight };
+    // Sound but no picture: the browser lacks the video codec and plays the audio track alone.
+    else if (isFinite(v.duration) && v.duration > 0) videoError();
+  }
+  function retryVideo() {
+    vid = { level: 2, failed: false, n: vid.n + 1, status: null, ready: false };
+  }
+  // Live photo clip: same steps, without the progress display (the clips are a few seconds long).
+  const liveLevel = $derived(Math.max(liveStep, liveVideo?.playable === false && liveVideo.stream_url ? 1 : 0));
+  const liveSrc = $derived(
+    !liveVideo ? '' : liveLevel === 0 || !liveVideo.stream_url ? fileUrl(liveVideo.id) : liveVideo.stream_url + (liveLevel === 2 ? '?force=1' : '')
+  );
+  function liveError() {
+    if (liveVideo?.stream_url && liveLevel < 2) {
+      liveStep = liveLevel + 1;
+      return;
+    }
+    playLive = false;
+    toast('这段实况视频无法在浏览器里播放', 'error');
+  }
+  // While the stream is being made: show progress, and switch to the finished (seekable) file once it is ready.
+  $effect(() => {
+    const url = useStream && !vid.failed ? motionFile?.stream_url : null;
+    const force = level === 2;
+    vid.n;
+    if (!url) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout>;
+    let wasRunning = false;
+    let fails = 0;
+    const tick = async () => {
+      try {
+        // start=1 also begins the conversion, which a browser that waits for the whole file needs.
+        const st = await api.streamStatus(url, { force, start: wholeFileOnly });
+        if (!alive) return;
+        vid.status = st;
+        if (st.state === 'running' || st.state === 'none') {
+          wasRunning ||= st.state === 'running';
+          timer = setTimeout(tick, 1500);
+        } else if (st.state === 'ready' || st.state === 'direct') {
+          if (wholeFileOnly) vid.ready = true;
+          else if (st.state === 'ready') switchToFinished(wasRunning);
+        } else if (wholeFileOnly) videoError();
+      } catch {
+        if (alive && ++fails < 3) timer = setTimeout(tick, 3000);
+      }
+    };
+    timer = setTimeout(tick, wholeFileOnly ? 0 : 600);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  });
+  /** The conversion is done: if the player is still on the growing stream (which cannot seek), reload it. */
+  function switchToFinished(sawRunning: boolean) {
+    const v = videoEl;
+    if (!v) return;
+    const check = () => {
+      const canSeek = v.seekable.length > 0 && v.seekable.end(v.seekable.length - 1) > 0;
+      if (sawRunning || !canSeek) reloadKeepingTime();
+    };
+    // A short clip can be finished before the player has even read its header.
+    if (v.readyState >= 1) check();
+    else v.addEventListener('loadedmetadata', check, { once: true });
+  }
+  function reloadKeepingTime() {
+    const v = videoEl;
+    if (!v) return;
+    const t = v.currentTime;
+    const paused = v.paused || v.ended;
+    v.addEventListener(
+      'loadedmetadata',
+      () => {
+        if (isFinite(v.duration) && t < v.duration - 0.3) v.currentTime = t;
+        if (!paused) v.play().catch(() => {});
+      },
+      { once: true }
+    );
+    v.load();
+  }
+  const streamPct = $derived.by(() => {
+    const p = vid.status?.progress;
+    if (p === null || p === undefined) return null;
+    return Math.round(clampN(p <= 1 ? p * 100 : p, 0, 100));
+  });
 
   // ---- gestures ----
   const pts = new Map<number, { x: number; y: number }>();
   let g: {
     mode: 'none' | 'swipe' | 'dismiss' | 'info' | 'pan' | 'pinch';
     x0: number; y0: number; t0: number;
-    z0: { s: number; x: number; y: number };
+    z0: View;
     d0: number; m0: { x: number; y: number };
-    moved: boolean;
+    moved: boolean; mouse: boolean;
   } | null = null;
   let dragX = $state(0);
   let dragY = $state(0);
+  let stripAnim = $state(true);
+  let grabbing = $state(false);
   let lastTap = { t: 0, x: 0, y: 0 };
   let tapTimer: ReturnType<typeof setTimeout>;
+  let trail: { t: number; x: number; y: number }[] = [];
 
   function down(e: PointerEvent) {
-    if ((e.target as HTMLElement).closest('button, video, a, input, textarea')) return;
+    if ((e.target as HTMLElement).closest('button, video, a, input, textarea, .zoombar, .notice')) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     stage!.setPointerCapture(e.pointerId);
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    animate = false;
+    stripAnim = false;
+    stopTween();
     if (pts.size === 2) {
+      if (!zoomable) return;
       const [p1, p2] = [...pts.values()];
-      const m = rel((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
+      const z0 = { ...target };
       dragX = 0;
       dragY = 0;
-      g = { mode: 'pinch', x0: 0, y0: 0, t0: Date.now(), z0: { ...zoom }, d0: Math.hypot(p1.x - p2.x, p1.y - p2.y), m0: m, moved: true };
+      // From here the scale is free and may overshoot its limits until the fingers lift.
+      auto = false;
+      loose = true;
+      mode = 'free';
+      freeS = z0.s;
+      pan = { x: z0.x, y: z0.y };
+      g = { mode: 'pinch', x0: 0, y0: 0, t0: Date.now(), z0, d0: Math.hypot(p1.x - p2.x, p1.y - p2.y) || 1, m0: rel((p1.x + p2.x) / 2, (p1.y + p2.y) / 2), moved: true, mouse: false };
       return;
     }
-    g = { mode: 'none', x0: e.clientX, y0: e.clientY, t0: Date.now(), z0: { ...zoom }, d0: 0, m0: { x: 0, y: 0 }, moved: false };
+    trail = [];
+    g = { mode: 'none', x0: e.clientX, y0: e.clientY, t0: Date.now(), z0: { ...target }, d0: 0, m0: { x: 0, y: 0 }, moved: false, mouse: e.pointerType === 'mouse' };
   }
   function move(e: PointerEvent) {
+    if (e.pointerType === 'mouse') poke();
     if (!pts.has(e.pointerId) || !g) return;
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (g.mode === 'pinch' && pts.size >= 2) {
+    if (g.mode === 'pinch') {
+      if (pts.size < 2) return;
       const [p1, p2] = [...pts.values()];
       const d = Math.hypot(p1.x - p2.x, p1.y - p2.y);
       const m = rel((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
-      const s = Math.min(8, Math.max(0.6, g.z0.s * (d / g.d0)));
+      const s = clampN(g.z0.s * (d / g.d0), sMin * 0.6, sMax * 1.3);
       const k = s / g.z0.s;
-      zoom = { s, x: m.x - (g.m0.x - g.z0.x) * k, y: m.y - (g.m0.y - g.z0.y) * k };
+      freeS = s;
+      pan = { x: m.x - (g.m0.x - g.z0.x) * k, y: m.y - (g.m0.y - g.z0.y) * k };
       return;
     }
     const dx = e.clientX - g.x0;
     const dy = e.clientY - g.y0;
-    if (!g.moved && Math.hypot(dx, dy) < 8) return;
     if (!g.moved) {
+      if (Math.hypot(dx, dy) < (g.mouse ? 4 : 8)) return;
       g.moved = true;
-      if (zoom.s > 1.01) g.mode = 'pan';
-      else if (e.pointerType === 'mouse') g.mode = Math.abs(dx) > Math.abs(dy) ? 'swipe' : 'none';
-      else if (Math.abs(dx) > Math.abs(dy)) g.mode = 'swipe';
-      else g.mode = dy > 0 ? 'dismiss' : 'info';
+      const { mx, my } = limits(g.z0.s);
+      const horiz = Math.abs(dx) > Math.abs(dy);
+      // Reading a long picture on a phone: pulling down at its top still closes, pulling up at its end opens the info.
+      const atTop = my > 0.5 && g.z0.y >= my - 0.5;
+      const atEnd = my > 0.5 && g.z0.y <= -my + 0.5;
+      if (!g.mouse && !horiz && mx <= 0.5 && ((dy > 0 && atTop) || (dy < 0 && atEnd))) g.mode = dy > 0 ? 'dismiss' : 'info';
+      // Drag moves the picture along any side that overflows; otherwise it is a swipe.
+      else if (horiz ? mx > 0.5 : my > 0.5) g.mode = 'pan';
+      else if (horiz) g.mode = 'swipe';
+      else if (!g.mouse) g.mode = dy > 0 ? 'dismiss' : 'info';
+      else g.mode = mx > 0.5 ? 'pan' : 'none';
+      grabbing = g.mode === 'pan';
     }
-    if (g.mode === 'pan') zoom = clamp({ s: zoom.s, x: g.z0.x + dx, y: g.z0.y + dy });
-    else if (g.mode === 'swipe') {
+    if (g.mode === 'pan') {
+      const raw = { x: g.z0.x + dx, y: g.z0.y + dy };
+      const c = clampPan(raw, g.z0.s);
+      pan = c;
+      // Past the side edge the drag carries on into the neighbouring picture, like a swipe.
+      const over = raw.x - c.x;
+      const end = (over > 0 && prevId === null) || (over < 0 && nextId === null);
+      dragX = end ? over / 3 : over;
+      const now = performance.now();
+      trail.push({ t: now, x: e.clientX, y: e.clientY });
+      while (trail.length > 2 && now - trail[0].t > 90) trail.shift();
+    } else if (g.mode === 'swipe') {
       // Rubber-band at the ends of the list.
-      const edge = (dx > 0 && prevId === null) || (dx < 0 && nextId === null);
-      dragX = edge ? dx / 3 : dx;
+      const end = (dx > 0 && prevId === null) || (dx < 0 && nextId === null);
+      dragX = end ? dx / 3 : dx;
     } else if (g.mode === 'dismiss') dragY = Math.max(0, dy);
     else if (g.mode === 'info') dragY = Math.min(0, dy);
+  }
+  /** Finish a sideways drag of the strip: go to the neighbour or spring back. */
+  function settleStrip(dt: number) {
+    const v = dragX / dt;
+    const far = Math.abs(dragX) > stageW * 0.2 || Math.abs(v) > 0.5;
+    if (far && dragX < 0 && nextId !== null) slide(1);
+    else if (far && dragX > 0 && prevId !== null) slide(-1);
+    else dragX = 0;
   }
   function up(e: PointerEvent) {
     if (!pts.has(e.pointerId)) return;
@@ -256,29 +653,28 @@
     if (!g) return;
     const cur = g;
     if (cur.mode === 'pinch') {
-      if (pts.size === 0) {
-        g = null;
-        animate = true;
-        if (zoom.s < 1.05) resetZoom();
-        else zoom = clamp(zoom);
-      } else {
+      // Back inside the limits; close to "fit" or 100% snaps onto it.
+      const from = { ...view };
+      loose = false;
+      const s = clampN(freeS, sMin, sMax);
+      if (Math.abs(s - 1) < 0.06) setView('fit', 1, { x: 0, y: 0 });
+      else if (s100 && Math.abs(s / s100 - 1) < 0.03) mode = 'one';
+      else freeS = s;
+      glide(from);
+      if (pts.size === 0) g = null;
+      else {
         // One finger left: continue as a pan from here.
         const [p] = [...pts.values()];
-        g = { mode: 'pan', x0: p.x, y0: p.y, t0: Date.now(), z0: { ...zoom }, d0: 0, m0: { x: 0, y: 0 }, moved: true };
+        trail = [];
+        g = { mode: 'pan', x0: p.x, y0: p.y, t0: Date.now(), z0: { ...target }, d0: 0, m0: { x: 0, y: 0 }, moved: true, mouse: false };
       }
       return;
     }
     g = null;
-    animate = true;
+    grabbing = false;
+    stripAnim = true;
     const dt = Math.max(1, Date.now() - cur.t0);
-    if (cur.mode === 'swipe') {
-      const v = dragX / dt;
-      const go_ = Math.abs(dragX) > stageW * 0.2 || Math.abs(v) > 0.5;
-      if (go_ && dragX < 0 && nextId !== null) slide(1);
-      else if (go_ && dragX > 0 && prevId !== null) slide(-1);
-      else dragX = 0;
-      return;
-    }
+    if (cur.mode === 'swipe') return settleStrip(dt);
     if (cur.mode === 'dismiss') {
       if (dragY > 110 || dragY / dt > 0.6) close();
       dragY = 0;
@@ -289,50 +685,99 @@
       dragY = 0;
       return;
     }
-    if (cur.mode === 'pan') return;
-    // A tap: double-tap zooms; single tap toggles the controls (touch only).
-    if (!cur.moved) {
+    if (cur.mode === 'pan') {
+      if (dragX) return settleStrip(dt);
+      // A flick keeps the picture gliding for a moment (touch only).
+      if (!cur.mouse && trail.length > 1) {
+        const a0 = trail[0];
+        const a1 = trail[trail.length - 1];
+        const span = Math.max(1, a1.t - a0.t);
+        const vx = (a1.x - a0.x) / span;
+        const vy = (a1.y - a0.y) / span;
+        if (performance.now() - a1.t < 60 && Math.hypot(vx, vy) > 0.25) scrollBy(-vx * 260, -vy * 260, 420);
+      }
+      return;
+    }
+    // A tap: double-tap zooms; a single tap toggles the controls. The mouse uses dblclick instead.
+    if (!cur.moved && !cur.mouse) {
       const now = Date.now();
       if (now - lastTap.t < 300 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) {
         clearTimeout(tapTimer);
         lastTap.t = 0;
-        if (!isMotion) toggleZoom(e.clientX, e.clientY);
+        toggleZoom(e.clientX, e.clientY, true);
         return;
       }
       lastTap = { t: now, x: e.clientX, y: e.clientY };
-      if (e.pointerType !== 'mouse') tapTimer = setTimeout(() => (chromeOn = !chromeOn), 280);
+      tapTimer = setTimeout(() => (chromeOn = !chromeOn), 280);
     }
+  }
+  function dblclick(e: MouseEvent) {
+    if (ui.touch || (e.target as HTMLElement).closest('button, video, a, .zoombar, .notice')) return;
+    toggleZoom(e.clientX, e.clientY, false);
   }
   // Animate the strip to the neighbour, then switch.
   let sliding = false;
   function slide(d: number) {
     if (sliding) return;
     sliding = true;
-    animate = true;
+    stripAnim = true;
     dragX = -d * (stageW + 24);
     setTimeout(() => {
-      animate = false;
+      stripAnim = false;
       step(d);
       dragX = 0;
       sliding = false;
     }, 220);
   }
 
+  // Mouse: the on-picture controls fade out when the pointer rests.
+  let idle = $state(false);
+  let overBar = false;
+  let idleTimer: ReturnType<typeof setTimeout>;
+  function poke() {
+    idle = false;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => (idle = !overBar), 2600);
+  }
+  $effect(() => {
+    poke();
+    return () => {
+      clearTimeout(idleTimer);
+      clearTimeout(tapTimer);
+      cancelAnimationFrame(raf);
+    };
+  });
+
   function onkey(e: KeyboardEvent) {
     const t = e.target as HTMLElement;
     if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || sheet) return;
-    if (e.key === 'Escape') {
-      if (zoom.s > 1.01) resetZoom();
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    const { my } = limits(target.s);
+    const pageY = stageH * 0.85;
+    if (k === 'Escape') {
+      if (mode !== 'fit' && zoomable) setMode('fit');
       else close();
-    } else if (e.key === 'ArrowLeft') go(-1);
-    else if (e.key === 'ArrowRight') go(1);
-    else if (e.key === 'i' || e.key === 'I') toggleInfo();
-    else if (e.key === 's' || e.key === 'S') a && setFavorite(!a.favorite);
-    else if (/^[0-5]$/.test(e.key) && !e.ctrlKey) setRating(Number(e.key));
-    else if (e.key === 'f' || e.key === 'F') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.();
-    else if (e.key === '+' || e.key === '=') zoomAt(zoom.s * 1.4, 0, 0, true);
-    else if (e.key === '-') zoomAt(zoom.s / 1.4, 0, 0, true);
-    else if (e.key === 't' || e.key === 'T') sheet = 'tags';
+    } else if (k === 'ArrowLeft') go(-1);
+    else if (k === 'ArrowRight') go(1);
+    else if (k === 'ArrowUp' && my) scrollBy(0, -stageH * 0.25);
+    else if (k === 'ArrowDown' && my) scrollBy(0, stageH * 0.25);
+    else if ((k === 'PageDown' || k === ' ') && my) scrollBy(0, e.shiftKey ? -pageY : pageY, 220);
+    else if (k === 'PageUp' && my) scrollBy(0, -pageY, 220);
+    else if (k === 'Home' && my) setView(mode, target.s, { x: target.x, y: TOP }, true);
+    else if (k === 'End' && my) setView(mode, target.s, { x: target.x, y: -TOP }, true);
+    else if (k === 'z') {
+      if (mode === 'one' || (!s100 && mode !== 'fit')) setMode('fit');
+      else if (s100) setMode('one');
+      else zoomAt(2.5, 0, 0, true);
+    } else if (k === 'x') setMode(mode === 'fill' ? 'fit' : 'fill');
+    else if (k === 'i') toggleInfo();
+    else if (k === 's') a && setFavorite(!a.favorite);
+    else if (/^[0-5]$/.test(k)) setRating(Number(k));
+    else if (k === 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.();
+    else if (k === '+' || k === '=') zoomAt(target.s * 1.4, 0, 0, 160);
+    else if (k === '-') zoomAt(target.s / 1.4, 0, 0, 160);
+    else if (k === 't') sheet = 'tags';
     else return;
     e.preventDefault();
   }
@@ -340,6 +785,45 @@
     infoOpen = !infoOpen;
     if (!ui.compact) localStorage.setItem('alight.viewerInfo', String(infoOpen));
   }
+
+  // ---- switching pictures ----
+  // Runs before the DOM updates, so a new picture never shows a frame with the previous one's state.
+  // (Declared last: it runs right away and touches the state above.)
+  $effect.pre(() => {
+    const cur = viewer.id;
+    if (cur === null) return;
+    untrack(() => {
+      detail = null;
+      error = '';
+      playLive = false;
+      showRaw = null;
+      fullOk = false;
+      fade = false;
+      imgErr = false;
+      retry = 0;
+      phSize = null;
+      vidSize = null;
+      hi = 'none';
+      vid = { ...VID0 };
+      liveStep = 0;
+      phErr = false;
+      born = performance.now();
+      stopTween();
+      loose = false;
+      if (!lock) setView('fit', 1, { x: 0, y: 0 });
+      else if (mode === 'fill') pan = { x: 0, y: TOP };
+      auto = true;
+      api
+        .asset(cur)
+        .then((d) => {
+          if (viewer.id === cur) {
+            detail = d;
+            notes = (d.asset.notes as string) ?? '';
+          }
+        })
+        .catch((e) => viewer.id === cur && (error = String(e)));
+    });
+  });
 
   // ---- formatting ----
   function fmtTaken(s: string | null) {
@@ -379,18 +863,44 @@
   function roleLabel(f: FileInfo) {
     return ({ primary: '主文件', raw: 'RAW', live_video: '动态视频', proxy: '预览代理', sidecar: '旁车文件', member: '同组文件' } as Record<string, string>)[f.role ?? ''] ?? f.role ?? '';
   }
-  const mp = $derived(a?.width && a?.height ? ((a.width * a.height) / 1e6).toFixed(1) : null);
+  /** "Canon" + "Canon EOS R5" reads better as just the model. */
+  function camName(a: Record<string, any>) {
+    const make = (a.make ?? '').trim();
+    const model = (a.model ?? '').trim();
+    if (!make || model.toLowerCase().startsWith(make.toLowerCase().split(' ')[0])) return model || make;
+    return `${make} ${model}`.trim();
+  }
+  const fileFacts = $derived.by(() => {
+    if (!a || !primary) return '';
+    const out: string[] = [];
+    const d = metaSize;
+    if (d) out.push(`${d.w} × ${d.h}`, `${((d.w * d.h) / 1e6).toFixed(1)} MP`);
+    out.push(fmtBytes(primary.size));
+    if (a.duration_ms) out.push(fmtDuration(a.duration_ms));
+    return out.join(' · ');
+  });
   const stripStyle = $derived(`transform: translate3d(${dragX}px, ${Math.max(0, dragY)}px, 0) scale(${dragY > 0 ? 1 - Math.min(0.25, dragY / 1500) : 1})`);
   const bgOpacity = $derived(dragY > 0 ? Math.max(0.2, 1 - dragY / 400) : 1);
+  const boxStyle = $derived(`width:${box.w}px;height:${box.h}px;transform:translate3d(${box.x}px,${box.y}px,0)`);
+  const barShown = $derived(zoomable && !ui.compact && chromeOn && (ui.touch || !idle));
 </script>
 
 <svelte:window onkeydown={onkey} />
 
-<div class="viewer" class:compact={ui.compact} class:chromeoff={!chromeOn} class:info={infoOpen && !ui.compact} role="dialog" aria-modal="true" aria-label="查看">
+{#snippet side(nid: number, dir: number)}
+  {@const b = natOf.has(nid) ? fitBox(natOf.get(nid)!, natOf.get(nid)!.w) : null}
+  <div class="slide" style:transform="translateX(calc({dir * 100}% + {dir * 24}px))">
+    <img src={viewUrl(nid)} alt="" draggable="false" style:width={b ? `${b.w}px` : null} style:height={b ? `${b.h}px` : null} onload={(e) => sideLoaded(nid, e)} />
+  </div>
+{/snippet}
+
+<div class="viewer" class:compact={ui.compact} class:chromeoff={!chromeOn} class:info={infoOpen && !ui.compact} class:idle={idle && !ui.touch} role="dialog" aria-modal="true" aria-label="查看">
   <div class="bg" style:opacity={bgOpacity}></div>
 
   <div
     class="stage"
+    class:pannable={canPan && zoomable}
+    class:grabbing
     bind:this={stage}
     bind:clientWidth={stageW}
     bind:clientHeight={stageH}
@@ -399,49 +909,98 @@
     onpointerup={up}
     onpointercancel={up}
     {onwheel}
-    ondblclick={(e) => !ui.touch && !isMotion && toggleZoom(e.clientX, e.clientY)}
+    ondblclick={dblclick}
     role="presentation"
   >
-    <div class="strip" class:anim={animate} style={stripStyle}>
-      {#if prevId !== null}
-        <div class="slide" style:transform="translateX(calc(-100% - 24px))">
-          <img class="full" src={viewUrl(prevId)} alt="" draggable="false" />
-        </div>
-      {/if}
+    <div class="strip" class:anim={stripAnim} style={stripStyle}>
+      {#if prevId !== null}{@render side(prevId, -1)}{/if}
       <div class="slide cur">
         {#key id}
-          <div class="zoom" class:anim={animate} style:transform="translate3d({zoom.x}px, {zoom.y}px, 0) scale({zoom.s})">
-            {#if error}
-              <p class="muted">{error}</p>
-            {:else if primary && !primary.online}
-              <div class="offline">
-                <img src={thumbUrl(id)} alt="" />
-                <p><HardDriveDownload size={18} /> 文件所在的硬盘{primary.volume_label ? `「${primary.volume_label}」` : ''}没有连接，只能看缩略图。</p>
+          {#if error}
+            <div class="notice"><ImageOff size={30} /><b>读取失败</b><p>{error}</p></div>
+          {:else if offline}
+            <div class="offline">
+              <img src={thumbUrl(id)} alt="" />
+              <p><HardDriveDownload size={18} /> 文件所在的硬盘{primary?.volume_label ? `「${primary.volume_label}」` : ''}没有连接，只能看缩略图。</p>
+            </div>
+          {:else if motionFile}
+            {#if vid.failed}
+              <div class="notice">
+                <VideoOff size={30} />
+                <b>这个视频无法在浏览器里播放</b>
+                <p>{vid.status?.error ? `${vid.status.error}。` : motionFile.stream_url ? '转码没有成功。' : '浏览器不支持它的编码格式（常见于 HEVC、ProRes）。'}可以下载原文件，用本地播放器打开。</p>
+                <div class="nrow">
+                  {#if motionFile.stream_url}<button onclick={retryVideo}><RotateCw size={15} />重新转码</button>{/if}
+                  <button onclick={() => download(motionFile)}><Download size={15} />下载原文件</button>
+                </div>
               </div>
-            {:else if primary && isMotion}
-              <!-- svelte-ignore a11y_media_has_caption -->
-              <video src={fileUrl(proxy?.id ?? primary.id)} controls autoplay playsinline poster={thumbUrl(id)}></video>
-            {:else if liveVideo && playLive}
-              <!-- svelte-ignore a11y_media_has_caption -->
-              <video class="full" src={fileUrl(liveVideo.id)} autoplay playsinline onended={() => (playLive = false)}></video>
+            {:else if waitingForFile}
+              <div class="media" style={boxStyle}><img class="ph" src={thumbUrl(id)} alt="" draggable="false" onload={phLoaded} /></div>
+              <div class="badge glass"><LoaderCircle size={14} class="spin" />正在转码{streamPct !== null ? ` ${streamPct}%` : ''}，这个浏览器要等转完才能播放</div>
             {:else}
-              {#if !fullOk}<img class="ph" src={thumbUrl(id)} alt="" draggable="false" />{/if}
-              <img class="full" class:ok={fullOk} bind:this={imgEl} src={viewUrl(id)} alt={primary?.name ?? ''} draggable="false"
-                onload={() => (fullOk = true)} />
+              <!-- svelte-ignore a11y_media_has_caption -->
+              <video class="media" bind:this={videoEl} style={boxStyle} src={videoSrc} controls autoplay playsinline poster={thumbUrl(id)}
+                onloadedmetadata={videoMeta} onerror={videoError}></video>
+              {#if useStream && vid.status?.state === 'running'}
+                <div class="badge glass"><LoaderCircle size={14} class="spin" />正在转码{streamPct !== null ? ` ${streamPct}%` : ''}，完成前不能拖动进度</div>
+              {/if}
             {/if}
-          </div>
+          {:else}
+            <div class="media" style={boxStyle}>
+              {#if !fullOk && !phErr}
+                <img class="ph" src={thumbUrl(id)} alt="" draggable="false" onload={phLoaded} onerror={() => (phErr = true)} />
+              {/if}
+              {#if liveVideo && playLive}
+                <!-- svelte-ignore a11y_media_has_caption -->
+                <video src={liveSrc} autoplay playsinline onended={() => (playLive = false)} onerror={liveError}></video>
+              {:else if !imgErr}
+                <img class="full" class:ok={fullOk} class:fade src={src} alt={primary?.name ?? ''} draggable="false" onload={fullLoaded} onerror={() => (imgErr = true)} />
+              {/if}
+            </div>
+            {#if imgErr}
+              <div class="notice over">
+                <ImageOff size={30} />
+                <b>无法显示这张图片</b>
+                <p>{a?.thumb_error ?? '文件可能已损坏，或者是暂时不支持预览的格式。'}</p>
+                <div class="nrow">
+                  <button onclick={() => ((imgErr = false), retry++)}><RotateCw size={15} />重试</button>
+                  {#if primary}<button onclick={() => download(primary)}><Download size={15} />下载原文件</button>{/if}
+                </div>
+              </div>
+            {/if}
+          {/if}
         {/key}
       </div>
-      {#if nextId !== null}
-        <div class="slide" style:transform="translateX(calc(100% + 24px))">
-          <img class="full" src={viewUrl(nextId)} alt="" draggable="false" />
-        </div>
-      {/if}
+      {#if nextId !== null}{@render side(nextId, 1)}{/if}
     </div>
 
     {#if !ui.compact}
       {#if prevId !== null}<button class="nav prev" onclick={() => go(-1)} title="上一张 (←)"><ChevronLeft size={28} /></button>{/if}
       {#if nextId !== null}<button class="nav next" onclick={() => go(1)} title="下一张 (→)"><ChevronRight size={28} /></button>{/if}
+    {/if}
+
+    {#if zoomable && !ui.compact}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="zoombar glass" class:show={barShown} onpointerenter={() => (overBar = true)} onpointerleave={() => ((overBar = false), poke())}>
+        <div class="seg" role="group" aria-label="缩放方式">
+          <button class:on={mode === 'fit'} onclick={() => setMode('fit')} title="完整显示整张照片 (Z)">适应</button>
+          <button class:on={mode === 'fill'} onclick={() => setMode('fill')} disabled={sFill < 1.02} title="铺满屏幕：长图从上往下看，全景从左往右看，滚轮滚动 (X)">填满</button>
+          <button class:on={mode === 'one'} onclick={() => setMode('one')} disabled={!s100} title="实际像素，1 个图像像素对应 1 个屏幕像素 (Z)">100%</button>
+        </div>
+        <span class="sep"></span>
+        <button class="zb" onclick={() => zoomAt(target.s / 1.25, 0, 0, 160)} disabled={view.s <= sMin * 1.001} title="缩小 (-)" aria-label="缩小"><Minus size={16} /></button>
+        <span class="pct tnum" title={reduced && hi === 'failed' ? '这种格式只能显示缩小的预览图，百分比按预览图计算' : '当前缩放比例'}>
+          {#if hi === 'loading'}<LoaderCircle size={13} class="spin" />{/if}{pct !== null ? `${pct}%` : '…'}
+        </span>
+        <button class="zb" onclick={() => zoomAt(target.s * 1.25, 0, 0, 160)} disabled={view.s >= sMax * 0.999} title="放大 (+)" aria-label="放大"><Plus size={16} /></button>
+        <span class="sep"></span>
+        <button class="zb" class:on={lock} onclick={toggleLock} title={lock ? '已锁定：切换照片时保持当前的缩放方式和位置，点击取消' : '锁定缩放：切换照片时保持当前的缩放方式和位置（逐张对比细节时有用）'} aria-label="锁定缩放" aria-pressed={lock}>
+          {#if lock}<Lock size={15} />{:else}<LockOpen size={15} />{/if}
+        </button>
+      </div>
+      {#if reduced && hi === 'failed' && mode !== 'fit'}
+        <div class="badge glass low">当前格式只有预览图，查看更多细节请下载原文件</div>
+      {/if}
     {/if}
   </div>
 
@@ -450,7 +1009,7 @@
     <div class="when">
       {#if a}
         <b>{fmtTaken(a.taken_at_local)}</b>
-        <span>{fmtClock(a.taken_at_local, a.tz_offset_min)}{#if viewer.count > 1}<span class="pos"> · {viewer.index + 1} / {viewer.count.toLocaleString()}</span>{/if}</span>
+        <span>{[fmtClock(a.taken_at_local, a.tz_offset_min), viewer.count > 1 ? `${viewer.index + 1} / ${viewer.count.toLocaleString()}` : ''].filter(Boolean).join(' · ')}</span>
       {/if}
     </div>
     <span class="grow"></span>
@@ -500,12 +1059,12 @@
         <textarea class="notes" placeholder="添加备注…" rows="2" bind:value={notes} onblur={saveNotes}></textarea>
 
         <div class="tags">
-          {#each a.tags ?? [] as t (t.id)}<span class="chip on">#{t.name}</span>{/each}
+          {#each a.tags ?? [] as t (t.id)}<button class="chip on" onclick={() => showTag(t)} title="查看带这个标签的所有照片">#{t.name}</button>{/each}
           <button class="chip" onclick={() => (sheet = 'tags')}><Plus size={13} />{a.tags?.length ? '编辑标签' : '添加标签'}</button>
         </div>
         {#if a.albums?.length}
           <div class="tags">
-            {#each a.albums as al (al.id)}<a class="chip" href="/albums" onclick={() => close()}><BookImage size={13} />{al.name}</a>{/each}
+            {#each a.albums as al (al.id)}<button class="chip" onclick={() => showAlbum(al)} title="打开这个相册"><BookImage size={13} />{al.name}</button>{/each}
           </div>
         {/if}
 
@@ -513,7 +1072,11 @@
           <li>
             <Calendar size={18} />
             <div>
-              <div>{fmtTaken(a.taken_at_local)} {fmtClock(a.taken_at_local, a.tz_offset_min)}</div>
+              {#if day}
+                <div><button class="jump" onclick={showDay} title="跳到时间轴上的这一天">{fmtTaken(a.taken_at_local)}<ArrowUpRight size={13} /></button> <span class="clock">{fmtClock(a.taken_at_local, a.tz_offset_min)}</span></div>
+              {:else}
+                <div>时间未知</div>
+              {/if}
               <div class="muted small" class:warn={a.date_confidence === 0}>来源：{dateSourceLabel[a.date_source] ?? a.date_source ?? '无'}</div>
             </div>
           </li>
@@ -521,8 +1084,12 @@
             <li>
               <Camera size={18} />
               <div>
-                <div>{[a.make, a.model].filter(Boolean).join(' ')}</div>
-                {#if a.lens}<div class="muted small">{a.lens}</div>{/if}
+                {#if a.model}
+                  <div><button class="jump" onclick={() => showSame('model', a.model)} title="查看这台设备拍的所有照片">{camName(a)}<ArrowUpRight size={13} /></button></div>
+                {:else if a.make}
+                  <div>{a.make}</div>
+                {/if}
+                {#if a.lens}<div class="small"><button class="jump muted" onclick={() => showSame('lens', a.lens)} title="查看这支镜头拍的所有照片">{a.lens}<ArrowUpRight size={12} /></button></div>{/if}
                 {#if exposure(a)}<div class="muted small">{exposure(a)}</div>{/if}
               </div>
             </li>
@@ -532,9 +1099,7 @@
               <FileIcon size={18} />
               <div>
                 <div class="name">{primary.name}</div>
-                <div class="muted small">
-                  {#if a.width}{a.width} × {a.height}{#if mp} · {mp} MP{/if} · {/if}{fmtBytes(primary.size)}{#if a.duration_ms} · {fmtDuration(a.duration_ms)}{/if}
-                </div>
+                <div class="muted small">{fileFacts}</div>
               </div>
             </li>
           {/if}
@@ -542,8 +1107,8 @@
             <li>
               <MapPin size={18} />
               <div>
-                <button class="link" onclick={showMap}>{a.latitude.toFixed(5)}, {a.longitude.toFixed(5)}</button>
-                <div class="muted small">在地图上查看这一带的照片</div>
+                <div><button class="jump" onclick={showMap} title="在地图上查看这一带的照片">{a.latitude.toFixed(5)}, {a.longitude.toFixed(5)}<ArrowUpRight size={13} /></button></div>
+                <div class="muted small">点坐标，在地图上看这一带的照片</div>
               </div>
             </li>
           {/if}
@@ -588,12 +1153,20 @@
 {:else if sheet === 'more'}
   <Sheet title="更多" onclose={() => (sheet = null)} width={420}>
     <div class="menu">
+      {#if zoomable && ui.compact}
+        <div class="mseg">
+          <button class:on={mode === 'fit'} onclick={() => ((sheet = null), setMode('fit'))}>适应屏幕</button>
+          <button class:on={mode === 'fill'} disabled={sFill < 1.02} onclick={() => ((sheet = null), setMode('fill'))}>填满屏幕</button>
+          <button class:on={mode === 'one'} disabled={!s100} onclick={() => ((sheet = null), setMode('one'))}>100%</button>
+        </div>
+      {/if}
       {#if primary}
         <button onclick={() => ((sheet = null), download(primary))}><Download size={18} />下载原文件</button>
         <button onclick={() => ((sheet = null), copyText(primary.path, '路径'))}><Copy size={18} />复制文件路径</button>
         <button onclick={() => ((sheet = null), showFolder(primary))}><FolderOpen size={18} />在文件夹中显示</button>
       {/if}
-      {#if a && a.latitude !== null}<button onclick={() => ((sheet = null), showMap())}><MapPin size={18} />在地图上查看</button>{/if}
+      {#if day}<button onclick={() => ((sheet = null), showDay())}><Calendar size={18} />在时间轴上看这一天</button>{/if}
+      {#if a && a.latitude !== null && a.latitude !== undefined}<button onclick={() => ((sheet = null), showMap())}><MapPin size={18} />在地图上查看</button>{/if}
       <button onclick={() => (sheet = 'album')}><BookImage size={18} />加入相册…</button>
     </div>
   </Sheet>
@@ -605,16 +1178,30 @@
   .stage { position: relative; flex: 1; min-width: 0; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
   .strip { position: absolute; inset: 0; will-change: transform; }
   .strip.anim { transition: transform .22s var(--ease); }
-  .slide { position: absolute; inset: 0; display: grid; place-items: center; }
-  .zoom { position: absolute; inset: 0; display: grid; place-items: center; transform-origin: center; will-change: transform; }
-  .zoom.anim { transition: transform .25s var(--ease); }
-  .zoom > *, .slide > img { grid-area: 1 / 1; }
-  .slide img, .slide video { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
-  .zoom img.ph { width: 100%; height: 100%; object-fit: contain; filter: blur(8px); transform: scale(1.01); }
-  .zoom img.full { width: 100%; height: 100%; object-fit: contain; opacity: 0; transition: opacity .2s; }
-  .zoom img.full.ok { opacity: 1; }
-  .slide > img.full { width: 100%; height: 100%; object-fit: contain; }
-  .zoom video { max-width: 100%; max-height: 100%; }
+  /* minmax(0, 1fr): the cell is exactly the stage, so percentages inside it never grow the track. */
+  .slide { position: absolute; inset: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; }
+  .slide > img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+  /* The current picture: sized and placed in pixels by the script. */
+  .media { position: absolute; left: 0; top: 0; will-change: transform; display: block; }
+  .media img, .media video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+  .media img.ph { filter: blur(8px); }
+  .media img.full { opacity: 0; }
+  .media img.full.fade { transition: opacity .2s; }
+  .media img.full.ok { opacity: 1; }
+  video.media { object-fit: contain; background: #000; }
+  .stage.pannable { cursor: grab; }
+  .stage.grabbing { cursor: grabbing; }
+  .notice { max-width: 420px; padding: 24px; text-align: center; color: #ddd; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .notice.over { position: relative; z-index: 1; background: rgba(0,0,0,.55); border-radius: 16px; backdrop-filter: blur(8px); }
+  .notice b { font-size: 16px; color: #fff; }
+  .notice p { margin: 0; font-size: 13px; line-height: 1.6; color: #bbb; }
+  .nrow { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; justify-content: center; }
+  .nrow button { background: rgba(255,255,255,.12); border-color: transparent; color: #fff; }
+  .nrow button:hover:not(:disabled) { background: rgba(255,255,255,.2); }
+  .badge { position: absolute; left: 50%; translate: -50% 0; top: calc(var(--vbar) + 8px); z-index: 2; display: flex; align-items: center; gap: 6px;
+    padding: 6px 12px; border-radius: 999px; font-size: 12.5px; color: #fff; white-space: nowrap; pointer-events: none;
+    --glass: rgba(24,24,26,.72); --glass-line: rgba(255,255,255,.12); max-width: calc(100% - 24px); overflow: hidden; text-overflow: ellipsis; }
+  .badge.low { top: auto; bottom: 70px; }
   .offline { text-align: center; color: #bbb; display: flex; flex-direction: column; align-items: center; gap: 10px; }
   .offline img { max-width: min(480px, 80vw); opacity: .6; border-radius: 8px; }
   .offline p { display: flex; gap: 8px; align-items: center; padding: 0 20px; }
@@ -635,8 +1222,25 @@
   .nav { position: absolute; top: 50%; translate: 0 -50%; width: 48px; height: 48px; border-radius: 50%; padding: 0; z-index: 2;
     background: rgba(0,0,0,.35); border: 0; color: #fff; opacity: 0; transition: opacity .2s; }
   .stage:hover .nav { opacity: 1; }
+  .idle .stage .nav { opacity: 0; }
   .nav:hover:not(:disabled) { background: rgba(0,0,0,.6); }
   .prev { left: 16px; } .next { right: 16px; }
+
+  /* Zoom controls: bottom centre, shown while the mouse is moving. */
+  .zoombar { position: absolute; left: 50%; bottom: 18px; translate: -50% 0; z-index: 3; display: flex; align-items: center; gap: 2px; padding: 4px;
+    border-radius: 999px; color: #fff; --glass: rgba(24,24,26,.72); --glass-line: rgba(255,255,255,.12);
+    opacity: 0; pointer-events: none; transition: opacity .2s; cursor: default; }
+  .zoombar.show { opacity: 1; pointer-events: auto; }
+  .zoombar button { background: transparent; border: 0; color: #fff; height: 30px; border-radius: 999px; font-size: 13px; }
+  .zoombar button:hover:not(:disabled) { background: rgba(255,255,255,.14); }
+  .zoombar button:disabled { opacity: .35; }
+  .seg { display: flex; gap: 2px; }
+  .seg button { padding: 0 12px; }
+  .seg button.on { background: #fff; color: #000; font-weight: 600; }
+  .zb { width: 30px; padding: 0; }
+  .zb.on { background: var(--accent) !important; color: var(--accent-text) !important; }
+  .pct { min-width: 52px; text-align: center; font-size: 13px; display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
+  .sep { width: 1px; height: 16px; background: rgba(255,255,255,.18); margin: 0 4px; }
   .chromeoff .bar, .chromeoff .actions { opacity: 0; pointer-events: none; }
 
   .actions { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; display: flex; padding: 24px 8px calc(8px + var(--sab));
@@ -664,7 +1268,16 @@
   .facts li { display: flex; gap: 14px; align-items: flex-start; }
   .facts li > :global(svg) { color: var(--muted); flex: none; margin-top: 2px; }
   .facts .name { word-break: break-all; }
-  .facts .link { padding: 0; }
+  .facts li > div { min-width: 0; }
+  /* Facts that lead somewhere (that day, same camera, the place): quiet dotted underline, accent on hover. */
+  .jump { display: inline; background: none; border: 0; border-radius: 4px; padding: 0; color: inherit; font-size: inherit; text-align: left; white-space: normal;
+    text-decoration: underline dotted var(--faint); text-underline-offset: 4px; }
+  .jump.muted { color: var(--muted); }
+  .jump:hover:not(:disabled) { background: none; color: var(--accent); text-decoration-style: solid; text-decoration-color: currentColor; }
+  .jump:active:not(:disabled) { transform: none; }
+  .jump :global(svg) { display: inline; vertical-align: -1px; margin-left: 2px; opacity: .5; }
+  .jump:hover :global(svg) { opacity: 1; }
+  .clock { color: var(--muted); white-space: nowrap; }
   h4 { margin: 24px 0 6px; font-size: 12px; color: var(--muted); font-weight: 600; }
   .file { border-top: 1px solid var(--line); padding: 10px 0; }
   .fhead { display: flex; gap: 8px; align-items: baseline; }
@@ -678,5 +1291,8 @@
   td { border-bottom: 1px solid var(--line); padding: 3px 4px; vertical-align: top; word-break: break-all; }
   td:first-child { color: var(--muted); width: 42%; }
   .menu { display: flex; flex-direction: column; }
+  .mseg { display: flex; gap: 6px; padding: 0 0 10px; }
+  .menu .mseg button { flex: 1; justify-content: center; height: 40px; background: var(--panel-2); border-radius: 10px; font-size: 14px; }
+  .menu .mseg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .menu button { justify-content: flex-start; gap: 12px; height: 48px; background: none; border: 0; font-size: 15px; }
 </style>

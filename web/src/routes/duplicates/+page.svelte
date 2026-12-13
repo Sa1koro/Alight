@@ -60,6 +60,7 @@
     <p class="muted lead">
       找到 <b>{data.total.toLocaleString()}</b> 组内容完全相同的文件，多出来的副本共占 <b>{fmtBytes(data.wasted_bytes)}</b>。
       已默认勾选建议清理的副本。清理是把文件移进所在素材文件夹的隔离区，不会删除，可以在「操作记录」里撤销。
+      隔离区里的文件仍然占着空间，确认不要了再到<a href="/quarantine">隔离区</a>永久删除。
     </p>
 
     {#each data.groups as g (g.id)}
@@ -117,6 +118,8 @@
 
 <style>
   .lead { max-width: 760px; line-height: 1.7; margin-bottom: 20px; }
+  .lead a { color: var(--accent); }
+  .lead a:hover { text-decoration: underline; }
   .group { display: flex; gap: 16px; padding: 14px; margin-bottom: 12px; }
   .thumb { padding: 0; border: 0; width: 120px; height: 120px; flex: none; border-radius: 10px; overflow: hidden; background: var(--panel-2); }
   .thumb img { width: 100%; height: 100%; object-fit: cover; }

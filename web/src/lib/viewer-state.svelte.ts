@@ -1,6 +1,6 @@
 // Shared viewer state: which asset is open, and the list it was opened from.
 // Opening pushes a history entry, so the phone's back gesture / button closes the viewer.
-import { pushState } from '$app/navigation';
+import { goto, pushState } from '$app/navigation';
 import { page } from '$app/state';
 
 export const viewer = $state<{ id: number | null; index: number; count: number; dirty: boolean }>({
@@ -23,6 +23,14 @@ export function openViewer(id: number, ids: number[]) {
 export function closeViewer() {
   if (page.state.viewer) history.back();
   else viewer.id = null;
+}
+/**
+ * Close the viewer by going somewhere else (that day in the timeline, the map, a filtered view...).
+ * The viewer's own history entry is replaced, so Back returns to the page it was opened from.
+ */
+export async function leaveViewer(target: string) {
+  if (location.pathname + location.search === target) return closeViewer();
+  await goto(target, { replaceState: true });
 }
 export function neighbour(delta: number): number | null {
   const j = viewer.index + delta;
