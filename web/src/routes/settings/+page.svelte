@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type Root, type Status, type EagleReport } from '$lib/api';
+  import { api, fmtBytes, type Root, type Status, type EagleReport, type StorageInfo } from '$lib/api';
   import { ui, setTheme, toast } from '$lib/ui.svelte';
   import { live } from '$lib/live.svelte';
   import Plus from '@lucide/svelte/icons/plus';
@@ -10,13 +10,18 @@
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import Trash from '@lucide/svelte/icons/trash-2';
   import Smartphone from '@lucide/svelte/icons/smartphone';
+  import Database from '@lucide/svelte/icons/database';
 
   let roots = $state<Root[]>([]);
   let status = $state<Status | null>(null);
   let path = $state('');
   let msg = $state('');
 
+  let storage = $state<StorageInfo | null>(null);
+  let storePath = $state('');
+  let storeMsg = $state('');
   async function refresh() {
+    api.storage().then((s) => (storage = s)).catch(() => {});
     try {
       [roots, status] = await Promise.all([api.roots(), api.status()]);
     } catch (e) {
@@ -25,15 +30,20 @@
   }
   onMount(() => {
     refresh();
-    const t = setInterval(() => api.status().then((s) => (status = s)).catch(() => {}), 1500);
+    const t = setInterval(() => {
+      api.status().then((s) => (status = s)).catch(() => {});
+      // A small library copies faster than one poll, so watch the storage card directly after a move.
+      if (storeMsg && !storage?.next_dir) api.storage().then((s) => (storage = s)).catch(() => {});
+    }, 1500);
     return () => clearInterval(t);
   });
 
   async function add() {
     msg = '';
     try {
-      await api.addRoot(path.trim());
+      const r = (await api.addRoot(path.trim())) as { id: number; scanning?: boolean };
       path = '';
+      if (r.scanning === false) msg = '已添加。现在有任务在运行，结束后点这个文件夹的「扫描」。';
       await refresh();
     } catch (e) {
       msg = String(e);
@@ -44,11 +54,29 @@
     await api.removeRoot(r.id).catch((e) => toast(String(e), 'error'));
     await refresh();
   }
-  async function scan() {
+  async function scan(root?: number) {
     msg = '';
-    const r = await api.scan().catch((e) => ((msg = String(e)), null));
-    if (r && !r.started) msg = '已经在扫描中';
+    const r = await api.scan(root).catch((e) => ((msg = String(e)), null));
+    if (r && !r.started) msg = '已经在扫描或执行其他任务，请等它结束';
   }
+  async function moveStorage() {
+    storeMsg = '';
+    const p = storePath.trim();
+    if (!confirm(`把数据库和缩略图复制到「${p}」？\n\n复制在后台进行，完成后重启栖光才会改用新位置；原位置的数据会保留，确认没问题后可以自己删除。`)) return;
+    try {
+      await api.moveStorage(p);
+      storeMsg = '正在复制，进度显示在上方的扫描进度里。';
+    } catch (e) {
+      storeMsg = String(e);
+    }
+  }
+  // Refresh the storage card when a background task (e.g. the copy) finishes.
+  let wasRunning = false;
+  $effect(() => {
+    const r = !!status?.progress.running;
+    if (wasRunning && !r) api.storage().then((s) => (storage = s)).catch(() => {});
+    wasRunning = r;
+  });
 
   // Eagle import: preview first, then apply.
   let eaglePath = $state('');
@@ -100,6 +128,7 @@
               {r.volume_label ?? ''} · {r.online ? '在线' : '离线'} · {r.files.toLocaleString()} 个文件 · 上次扫描 {fmtTime(r.last_scan_at)}
             </div>
           </div>
+          <button class="icon" onclick={() => scan(r.id)} disabled={running || !r.online} title="只扫描这个文件夹（只读取新增或变化的文件）"><RefreshCw size={16} /></button>
           <button class="icon" onclick={() => remove(r)} title="移除"><Trash size={16} /></button>
         </div>
       {:else}
@@ -114,7 +143,8 @@
           {#if pct !== null}<div class="bar"><span style:width="{pct}%"></span></div>{/if}
         </div>
       {:else}
-        <button class="primary" onclick={scan} disabled={!roots.length}><RefreshCw size={15} />扫描全部</button>
+        <button class="primary" onclick={() => scan()} disabled={!roots.length}><RefreshCw size={15} />扫描全部</button>
+        <span class="muted small">重新扫描只读取新增或改动过的文件。</span>
       {/if}
     </div>
     {#if status}
@@ -127,6 +157,27 @@
       {/if}
     {/if}
   </section>
+
+  {#if storage}
+    <section class="card">
+      <h2><Database size={17} />数据存储位置</h2>
+      <p class="muted small">数据库和缩略图都放在这里（不含你的照片本身）。照片多时缩略图会占不少空间，可以迁到其他硬盘，最好是 SSD。</p>
+      <div class="mono rpath store">{storage.dir}</div>
+      <div class="stats tnum">
+        <div><b>{fmtBytes(storage.db_bytes)}</b><span>数据库</span></div>
+        <div><b>{fmtBytes(storage.cache_bytes)}</b><span>缩略图 {storage.cache_files.toLocaleString()} 个</span></div>
+        {#if storage.free_bytes !== null}<div><b>{fmtBytes(storage.free_bytes)}</b><span>这块盘剩余</span></div>{/if}
+      </div>
+      {#if storage.next_dir}
+        <p class="warn small">已迁移到 <span class="mono">{storage.next_dir}</span>，重启栖光后生效。</p>
+      {/if}
+      <div class="add">
+        <input type="text" bind:value={storePath} placeholder="新位置（空文件夹），例如 D:\Alight" />
+        <button onclick={moveStorage} disabled={running || !storePath.trim()}>迁移到这里</button>
+      </div>
+      {#if storeMsg && !storage.next_dir}<p class="muted small">{storeMsg}</p>{/if}
+    </section>
+  {/if}
 
   <section class="card">
     <h2>从 Eagle 导入</h2>
@@ -209,6 +260,7 @@
   .ic.on { color: var(--good); }
   .rmain { flex: 1; min-width: 0; }
   .rpath { font-size: 13px; word-break: break-all; color: var(--text); }
+  .store { margin: 4px 0 12px; }
   .scan { display: flex; gap: 14px; align-items: center; margin-top: 14px; }
   .prog { flex: 1; min-width: 0; }
   .st { display: flex; gap: 6px; align-items: center; font-size: 13px; }
