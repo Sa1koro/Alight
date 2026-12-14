@@ -27,7 +27,18 @@ export type FileInfo = {
   volume_id?: number;
   /** Path relative to the volume mount, with '/'. */
   rel_path?: string;
+  /** Videos: false when browsers cannot play the original (HEVC, ProRes...). */
+  playable?: boolean;
+  /** Videos: transcoded version; plays while it is being made, seekable once it is ready. */
+  stream_url?: string | null;
   metadata: Record<string, unknown> | null;
+};
+/** `direct` = the original needs no conversion (the stream address just redirects to it). */
+export type StreamStatus = {
+  state: 'none' | 'running' | 'ready' | 'failed' | 'direct';
+  progress: number | null;
+  error: string | null;
+  encoder?: string;
 };
 export type AssetDetail = {
   asset: Record<string, any>;
@@ -58,10 +69,28 @@ export type Root = {
   last_scan_at: string | null;
 };
 
+/** Server errors are sentences meant for the user: `String(e)` gives them as they are, without "Error:". */
+export class ApiError extends Error {
+  /** HTTP status of the refusal; 0 when the server could not be reached at all. */
+  readonly status: number;
+  constructor(message: string, status = 0) {
+    super(message);
+    this.status = status;
+  }
+  override toString() {
+    return this.message;
+  }
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(url, init);
+  let r: Response;
+  try {
+    r = await fetch(url, init);
+  } catch {
+    throw new ApiError('连接不上栖光后台，请确认程序还在运行');
+  }
   const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error((body as any).error ?? r.statusText);
+  if (!r.ok) throw new ApiError((body as any).error ?? (r.statusText || `请求失败（${r.status}）`), r.status);
   return body as T;
 }
 
@@ -79,6 +108,10 @@ export const api = {
       body: JSON.stringify({ ids })
     }),
   asset: (id: number) => req<AssetDetail>(`/api/assets/${id}`),
+  /** `start` begins the conversion without a player attached; `force` asks for a real re-encode to H.264. */
+  streamStatus: (streamUrl: string, o: { start?: boolean; force?: boolean } = {}) =>
+    req<StreamStatus>(`${streamUrl}/status?${o.start ? 'start=1&' : ''}${o.force ? 'force=1' : ''}`),
+  retryThumb: (id: number) => req<{ ok: boolean; error: string | null }>(`/api/assets/${id}/thumb/retry`, { method: 'POST' }),
   roots: () => req<Root[]>('/api/roots'),
   addRoot: (path: string) =>
     req<{ id: number }>('/api/roots', {
@@ -93,6 +126,7 @@ export const api = {
     req('/api/storage/move', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path }) }),
   cancel: () => req('/api/scan/cancel', { method: 'POST' }),
   duplicates: (offset = 0) => req<any>(`/api/duplicates?offset=${offset}&limit=100`),
+  /** [id, lat, lon]; pass coord=gcj02 for map sources that use the shifted Chinese coordinates. */
   mapPoints: (q = '') => req<[number, number, number][]>(`/api/map/points?${q}`),
   importEagle: (path: string, dry_run: boolean) =>
     req<EagleReport>('/api/import/eagle', {
@@ -152,8 +186,74 @@ export const org = {
   albumAssets: (id: number, add: number[], remove: number[] = []) => send('POST', `/api/albums/${id}/assets`, { add, remove })
 };
 
+// ---- map tiles: fetched and cached by the server, so phones on the LAN need no internet of their own ----
+export type MapPreset = {
+  id: string;
+  name: string;
+  attribution: string;
+  max_zoom: number;
+  coord: 'wgs84' | 'gcj02';
+  needs_key: boolean;
+  kind: 'map' | 'imagery';
+  /** Already a dark style: must not be dimmed again in the dark theme. */
+  dark: boolean;
+};
+export type MapOffline = {
+  name: string;
+  path: string;
+  format: string;
+  min_zoom: number | null;
+  max_zoom: number | null;
+  bytes: number;
+  /** False for vector packs and unreadable files; `problem` says why. */
+  usable: boolean;
+  problem: string | null;
+  /** Registered by path, as opposed to lying in the library's maps folder. */
+  external: boolean;
+};
+export type MapConfig = {
+  /** A preset id, 'custom', or 'offline:<name>'. */
+  source: string;
+  url_template: string;
+  key: string;
+  /** '' = follow the system proxy, 'direct' = none, or http://… / socks5://… */
+  proxy: string;
+  /** Coordinates of a custom source: '' / 'wgs84' or 'gcj02'. */
+  custom_coord: string;
+  attribution: string;
+  max_zoom: number;
+  coord: 'wgs84' | 'gcj02';
+  kind: 'map' | 'imagery';
+  dark: boolean;
+  /** Why the saved source cannot work (missing pack, bad address), if so. */
+  problem: string | null;
+  /** The proxy "follow the system" currently means (host:port, or with a scheme such as socks5://), or null when there is none. */
+  system_proxy: string | null;
+  /** A sentence for the user when the system has a proxy setup the server cannot use (a PAC script, no HTTPS entry). */
+  system_proxy_note?: string | null;
+  presets: MapPreset[];
+  offline: MapOffline[];
+  offline_dir: string;
+  cache: { tiles: number; bytes: number };
+};
+export type MapPatch = Partial<Pick<MapConfig, 'source' | 'url_template' | 'key' | 'proxy' | 'custom_coord'>>;
+export type MapTest = { ok: boolean; ms: number; bytes: number; error: string | null };
+export const mapApi = {
+  config: () => req<MapConfig>('/api/map/config'),
+  save: (patch: MapPatch) => send<MapConfig>('PUT', '/api/map/config', patch),
+  /** Fetch one tile with the saved settings, or with `patch` to try settings before saving them. */
+  test: (patch: MapPatch = {}) => send<MapTest>('POST', '/api/map/test', patch),
+  clearCache: () => send<unknown>('POST', '/api/map/cache/clear'),
+  addOffline: (path: string) => send<{ pack: MapOffline }>('POST', '/api/map/offline', { path }),
+  /** Only forgets the file; nothing on disk is deleted. */
+  removeOffline: (name: string) => send<unknown>('DELETE', `/api/map/offline/${encodeURIComponent(name)}`)
+};
+export const tileUrl = '/api/map/tiles/{z}/{x}/{y}';
+
 export const thumbUrl = (id: number) => `/api/assets/${id}/thumb`;
 export const viewUrl = (id: number) => `/api/assets/${id}/view`;
+/** Original resolution as JPEG, for formats whose normal view is a reduced preview (RAW, HEIC...). */
+export const viewFullUrl = (id: number) => `/api/assets/${id}/view?size=full`;
 export const fileUrl = (id: number) => `/api/files/${id}/content`;
 
 export function fmtBytes(n: number): string {
@@ -196,13 +296,15 @@ export const kindLabel: Record<string, string> = {
 
 export type OpItem = {
   seq: number;
-  /** rename (same drive) | copy (to another drive; original set aside) | uncopy (undo of copy) */
+  /** rename (same drive) | copy (to another drive; original set aside) | uncopy (undo of copy)
+   *  | delete (emptying the quarantine: `src` is removed for good, `dst` is empty) */
   action?: string;
   file_id: number | null;
   src: string;
   dst: string;
   size: number;
   status: string;
+  /** Why it failed or was skipped. On a planned `delete`: a warning that no other copy could be confirmed. */
   error: string | null;
 };
 export type OpView = {
@@ -216,12 +318,28 @@ export type OpView = {
   items: OpItem[];
   problems: { file_id: number | null; path: string; reason: string }[];
   total_bytes: number;
+  /** False for undo and purge operations, and once nothing is left where the operation put it. */
+  undoable?: boolean;
 };
 export type OpSummary = Omit<OpView, 'items' | 'problems' | 'total_bytes'> & {
   files: number;
   done: number;
   failed: number;
   bytes: number;
+  undoable?: boolean;
+};
+
+/** Counts for one operation, cheap enough to ask for every second while it runs. */
+export type OpProgress = {
+  id: number;
+  kind: string;
+  status: string;
+  files: number;
+  done: number;
+  failed: number;
+  skipped: number;
+  bytes: number;
+  bytes_done: number;
 };
 
 const post = <T>(url: string, body?: unknown) =>
@@ -236,12 +354,46 @@ export const ops = {
   planMove: (asset_ids: number[], dest: string, note?: string) => post<OpView>('/api/ops/move', { asset_ids, dest, note }),
   list: () => req<OpSummary[]>('/api/ops'),
   get: (id: number) => req<OpView>(`/api/ops/${id}`),
+  progress: (id: number) => req<OpProgress>(`/api/ops/${id}/progress`),
   execute: (id: number) => post<OpView>(`/api/ops/${id}/execute`),
   undo: (id: number) => post<OpView>(`/api/ops/${id}/undo`),
-  discard: (id: number) => post(`/api/ops/${id}/discard`)
+  discard: (id: number) => post(`/api/ops/${id}/discard`),
+  /** The same while the page is being closed or reloaded: the request outlives the page, its answer is not awaited. */
+  discardOnUnload: (id: number) => {
+    fetch(`/api/ops/${id}/discard`, { method: 'POST', headers: { 'content-type': 'application/json' }, keepalive: true }).catch(() => {});
+  },
+  /** What is set aside in the quarantine folders right now, measured on the connected drives. */
+  quarantine: () => req<QuarantineView>('/api/quarantine'),
+  /** Plan emptying the quarantine. Nothing is deleted until `executePurge`. */
+  planPurge: (o: { op_ids?: number[]; all?: boolean; include_unverified?: boolean }) => post<OpView>('/api/ops/purge', o),
+  /** Deletes the planned files for good. Only call after the user has explicitly confirmed. */
+  executePurge: (id: number) => post<OpView>(`/api/ops/${id}/execute`, { confirm_permanent_delete: true })
 };
 
-export const opKindLabel: Record<string, string> = { quarantine: '移入隔离区', move: '移动', undo: '撤销' };
+export type QuarantineBatch = {
+  /** The operation that put the files there; null for a folder this library does not know. */
+  op_id: number | null;
+  /** Folder name under .alight-quarantine (normally the operation number). */
+  name: string;
+  kind: string | null;
+  status: string | null;
+  created_at: string | null;
+  note: string | null;
+  files: number;
+  bytes: number;
+  volume_label: string;
+  /** False when a drive holding part of the batch is not connected. */
+  online: boolean;
+  dirs: string[];
+};
+export type QuarantineView = {
+  files: number;
+  bytes: number;
+  batches: QuarantineBatch[];
+  volumes: { label: string; mount: string | null; files: number; bytes: number; free_bytes: number | null }[];
+};
+
+export const opKindLabel: Record<string, string> = { quarantine: '移入隔离区', move: '移动', undo: '撤销', purge: '清理隔离区' };
 export const opStatusLabel: Record<string, string> = {
   planned: '待确认',
   running: '执行中',
@@ -249,14 +401,57 @@ export const opStatusLabel: Record<string, string> = {
   partial: '部分完成',
   failed: '失败',
   undone: '已撤销',
-  discarded: '已取消'
+  discarded: '已取消',
+  purged: '已清理'
 };
-export const actionLabel: Record<string, string> = { rename: '移动', copy: '复制到另一块硬盘', uncopy: '撤销复制' };
+export const actionLabel: Record<string, string> = { rename: '移动', copy: '复制到另一块硬盘', uncopy: '撤销复制', delete: '永久删除' };
 export const itemStatusLabel: Record<string, string> = {
   planned: '待执行',
   in_progress: '执行中',
   done: '完成',
   skipped: '已跳过',
   failed: '失败',
-  undone: '已撤销'
+  undone: '已撤销',
+  purged: '已永久删除'
+};
+
+// ---- decoding tools, video conversion and caches ----
+export type MediaSettings = {
+  video_encoder: 'auto' | 'software' | 'nvenc' | 'qsv' | 'amf';
+  /** Let the graphics card decode the source while converting. */
+  hw_decode: boolean;
+  /** Short side of converted video (1080 = 1080p); 0 keeps the source size. */
+  max_height: number;
+  /** Program or folder; empty = found automatically. */
+  ffmpeg_path: string;
+  exiftool_path: string;
+};
+export type ToolsInfo = {
+  exiftool: { path: string; version: string | null } | null;
+  ffmpeg: {
+    path: string;
+    version: string;
+    /** Can read iPhone HEIC (needs FFmpeg 7.1 or newer). */
+    heif_tiles: boolean;
+    hwaccels: string[];
+    encoders: string[];
+    filters: string[];
+    /** Present in this FFmpeg build; `works` = a test encode succeeded on this machine. */
+    hardware_encoders: { name: string; works: boolean }[];
+    encoder_in_use: string | null;
+    hdr_tonemap: boolean;
+  } | null;
+  /** Plain sentences about what is missing or too old. */
+  problems: string[];
+  thumb_failures: { reason: string; count: number; example_asset: number | null }[];
+};
+export type CacheInfo = { dir: string; bytes: number; kinds: { kind: string; name: string; files: number; bytes: number }[] };
+export const media = {
+  settings: () => req<MediaSettings>('/api/settings/media'),
+  save: (patch: Partial<MediaSettings>) => send<MediaSettings>('PUT', '/api/settings/media', patch),
+  tools: (refresh = false) => req<ToolsInfo>('/api/tools' + (refresh ? '?refresh=1' : '')),
+  retryThumbs: () => post<{ reset: number; started: boolean }>('/api/thumbs/retry'),
+  cache: () => req<CacheInfo>('/api/cache'),
+  /** Removes regenerable files from the library folder (never anything on the media drives). */
+  clearCache: (kinds: string[]) => post<{ freed_bytes: number }>('/api/cache/clear', { kinds })
 };

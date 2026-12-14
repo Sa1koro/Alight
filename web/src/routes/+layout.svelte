@@ -278,7 +278,7 @@
         <dl>
           <dt><kbd>/</kbd> <kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>搜索</dd>
           <dt><kbd>F</kbd></dt><dd>打开 / 关闭筛选</dd>
-          <dt><kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>7</kbd></dt><dd>切换页面</dd>
+          <dt><kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>9</kbd></dt><dd>切换页面</dd>
           <dt><kbd>Ctrl</kbd>+滚轮 · <kbd>+</kbd> <kbd>-</kbd></dt><dd>放大 / 缩小缩略图</dd>
           <dt>拖动空白处</dt><dd>框选</dd>
           <dt><kbd>Ctrl</kbd>/<kbd>Shift</kbd>+点击</dt><dd>多选 / 连续选择</dd>
@@ -286,7 +286,9 @@
           <dt>右键</dt><dd>更多操作</dd>
           <dt><kbd>←</kbd> <kbd>→</kbd> · <kbd>Esc</kbd></dt><dd>查看器里切换 / 关闭</dd>
           <dt><kbd>I</kbd> · <kbd>S</kbd> · <kbd>0</kbd>-<kbd>5</kbd></dt><dd>查看器：信息面板 · 收藏 · 评分</dd>
-          <dt>滚轮 · 双击</dt><dd>查看器里缩放</dd>
+          <dt>滚轮 · 双击</dt><dd>查看器：以指针为中心缩放 · 在完整显示和 100% 之间切换</dd>
+          <dt><kbd>Z</kbd> · <kbd>X</kbd> · <kbd>+</kbd> <kbd>-</kbd></dt><dd>查看器：适应 ↔ 100% · 填满 · 放大 / 缩小</dd>
+          <dt>按住拖动 · <kbd>空格</kbd> <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>查看器：放大后移动画面 · 上下翻看长图</dd>
         </dl>
       </section>
       <section>

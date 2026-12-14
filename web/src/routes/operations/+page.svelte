@@ -6,6 +6,7 @@
   import ShieldAlert from '@lucide/svelte/icons/shield-alert';
   import Undo2 from '@lucide/svelte/icons/undo-2';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import Trash from '@lucide/svelte/icons/trash-2';
 
   let list = $state<OpSummary[]>([]);
   let status = $state<Status | null>(null);
@@ -32,15 +33,18 @@
     }
   }
   const fmtTime = (s: string | null) => (s ? new Date(s).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }) : '');
-  const icon = (k: string) => (k === 'quarantine' ? ShieldAlert : k === 'undo' ? Undo2 : FolderInput);
+  const icon = (k: string) => (k === 'quarantine' ? ShieldAlert : k === 'undo' ? Undo2 : k === 'purge' ? Trash : FolderInput);
   const tone = (s: string) => (s === 'done' ? 'good' : s === 'failed' ? 'bad' : s === 'partial' || s === 'planned' || s === 'running' ? 'warn' : 'muted');
 </script>
 
 <div class="page-pad">
   <h1 class="page-title">操作记录</h1>
   <p class="muted lead">
-    所有对硬盘的改动都会先列出计划、经你确认后再执行，并逐个文件记账，可以撤销。
-    {#if status}隔离区里现在有 <b>{(status.counts.quarantined_files ?? 0).toLocaleString()}</b> 个文件，共 {fmtBytes(status.counts.quarantined_bytes ?? 0)}。{/if}
+    所有对硬盘的改动都会先列出计划、经你确认后再执行，并逐个文件记账。移动和移入隔离区可以撤销；清理隔离区是永久删除，不能撤销。
+    {#if status}
+      隔离区里现在有 <b>{(status.counts.quarantined_files ?? 0).toLocaleString()}</b> 个文件，共 {fmtBytes(status.counts.quarantined_bytes ?? 0)}。
+      <a href="/quarantine">查看并清理隔离区</a>
+    {/if}
   </p>
   {#if error}<p class="bad">{error}</p>{/if}
   {#if ready && list.length === 0}
@@ -74,6 +78,8 @@
 
 <style>
   .lead { max-width: 760px; line-height: 1.7; }
+  .lead a { color: var(--accent); white-space: nowrap; }
+  .lead a:hover { text-decoration: underline; }
   .list { display: flex; flex-direction: column; gap: 8px; max-width: 900px; margin-top: 18px; }
   .op { justify-content: flex-start; align-items: center; gap: 14px; padding: 14px 16px; text-align: left; border-radius: var(--radius); }
   .op:hover:not(:disabled) { background: var(--panel-2); }

@@ -5,13 +5,14 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import { page } from '$app/state';
   import { api, type Month } from '$lib/api';
   import { filter, filterQuery, activeCount } from '$lib/filter.svelte';
   import { live } from '$lib/live.svelte';
   import { openViewer } from '$lib/viewer-state.svelte';
   import { Selection } from '$lib/selection.svelte';
-  import { ui, rowHeight } from '$lib/ui.svelte';
+  import { ui, rowHeight, toast } from '$lib/ui.svelte';
   import { chrome, typing } from '$lib/chrome.svelte';
   import Gallery from '$lib/Gallery.svelte';
   import SelectionBar from '$lib/SelectionBar.svelte';
@@ -32,6 +33,7 @@
   let sheet = $state<'tags' | 'album' | 'move' | 'more' | 'ai' | null>(null);
   let menu = $state<{ id: number; x: number; y: number } | null>(null);
   let scroller = $state<HTMLDivElement>();
+  let gallery = $state<Gallery>();
 
   function monthTitle(ym: string) {
     if (ym === 'unknown') return '未知时间';
@@ -47,7 +49,7 @@
   };
 
   let gen = 0;
-  const loading = new Set<string>();
+  const loading = new Map<string, Promise<void>>();
   $effect(() => {
     const q = query;
     if (cache.query === q && sections.length) return; // restored from cache
@@ -63,6 +65,7 @@
         if (scroller) scroller.scrollTop = 0;
         error = '';
         ready = true;
+        jumpToDay();
       })
       .catch((e) => {
         error = String(e);
@@ -70,21 +73,62 @@
       });
   });
 
-  async function need(si: number) {
+  function need(si: number): Promise<void> {
     const s = sections[si];
-    if (!s || s.items || loading.has(s.key)) return;
+    if (!s || s.items) return Promise.resolve();
+    const busy = loading.get(s.key);
+    if (busy) return busy;
     const my = gen;
-    loading.add(s.key);
-    try {
-      const items = await api.month(s.key, query);
-      if (my !== gen) return;
-      const i = sections.findIndex((x) => x.key === s.key);
-      if (i >= 0) sections = sections.with(i, { ...sections[i], items, count: items.length });
-    } catch {
-      // Leave the placeholder; it is retried when scrolled into view again.
-    } finally {
-      loading.delete(s.key);
+    const job: Promise<void> = (async () => {
+      try {
+        const items = await api.month(s.key, query);
+        if (my !== gen) return;
+        const i = sections.findIndex((x) => x.key === s.key);
+        if (i >= 0) sections = sections.with(i, { ...sections[i], items, count: items.length });
+      } catch {
+        // Leave the placeholder; it is retried when scrolled into view again.
+      } finally {
+        if (my === gen) loading.delete(s.key);
+      }
+    })();
+    loading.set(s.key, job);
+    return job;
+  }
+
+  // ---- "show this day" from a photo's details: /?day=YYYY-MM-DD&focus=<asset id> ----
+  const dayParam = $derived(page.url.searchParams.get('day'));
+  const focusParam = $derived(Number(page.url.searchParams.get('focus')) || undefined);
+  let jump: { day: string; focus?: number } | null = null;
+  $effect(() => {
+    const day = dayParam;
+    const focus = focusParam;
+    if (!day) return;
+    untrack(() => {
+      jump = { day, focus };
+      // The whole day, not just what the current filter lets through. Changing the filter reloads
+      // the months, and the jump continues from there.
+      if (activeCount() > 0) filter.f = {};
+      else jumpToDay();
+    });
+  });
+  async function jumpToDay() {
+    const j = jump;
+    if (!j || !ready || !sections.length) return;
+    const si = sections.findIndex((s) => s.key === j.day.slice(0, 7));
+    if (si < 0) {
+      jump = null;
+      toast('时间轴上没有找到这一天的照片');
+      return;
     }
+    await tick();
+    if (!sections[si].items) {
+      gallery?.reveal({ si });
+      await need(si);
+      await tick();
+      if (jump !== j) return;
+    }
+    jump = null;
+    if (!gallery?.reveal({ si, day: j.day, id: j.focus })) gallery?.reveal({ si, day: j.day }) || gallery?.reveal({ si });
   }
 
   // Library changed (scan running, or we edited metadata): refresh counts and loaded months in place.
@@ -151,6 +195,7 @@
   </div>
 {:else}
   <Gallery
+    bind:this={gallery}
     {sections}
     selection={selection}
     scrubber

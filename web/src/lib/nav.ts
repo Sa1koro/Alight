@@ -8,6 +8,7 @@ import History from '@lucide/svelte/icons/history';
 import HardDrive from '@lucide/svelte/icons/hard-drive';
 import Album from '@lucide/svelte/icons/book-image';
 import Sparkles from '@lucide/svelte/icons/sparkles';
+import Trash from '@lucide/svelte/icons/trash-2';
 
 export type NavItem = {
   href: string;
@@ -27,6 +28,7 @@ export const nav: NavItem[] = [
   { href: '/ai', label: 'AI 素材包', icon: Sparkles, group: 'library' },
   { href: '/duplicates', label: '重复文件', icon: CopyIcon, group: 'tools' },
   { href: '/operations', label: '操作记录', icon: History, group: 'tools' },
+  { href: '/quarantine', label: '隔离区', icon: Trash, group: 'tools' },
   { href: '/settings', label: '素材与设置', icon: HardDrive, group: 'tools' }
 ];
 

@@ -5,7 +5,7 @@
   import type { Snippet } from 'svelte';
   import { untrack } from 'svelte';
   import { thumbUrl, fmtDuration } from './api';
-  import { layout as computeLayout, visibleBlocks, tileAt, sectionAt, type Section, type Layout, type PlacedTile } from './gallery-layout';
+  import { layout as computeLayout, visibleBlocks, blockAt, tileAt, sectionAt, type Section, type Layout, type PlacedTile } from './gallery-layout';
   import type { Selection } from './selection.svelte';
   import { ui, rowHeight } from './ui.svelte';
   import Scrubber from './Scrubber.svelte';
@@ -108,6 +108,42 @@
     }
   });
   let restored = false;
+
+  // ---- jumping to a day or a photo ----
+  let flashId = $state<number | null>(null);
+  let flashTimer: ReturnType<typeof setTimeout>;
+  /**
+   * Scroll to a section, to a day inside it, or to one photo (which then flashes briefly).
+   * Returns false when the target is not laid out yet, e.g. its section has not been loaded.
+   */
+  export function reveal(target: { si?: number; day?: string; id?: number }): boolean {
+    if (!scroller) return false;
+    const l = lay;
+    const tile = target.id !== undefined ? l.tiles.find((t) => t.a.id === target.id) : undefined;
+    const si = target.si ?? (tile ? sectionAt(l, tile.y) : undefined);
+    let y: number | null = null;
+    if (target.day !== undefined && si !== undefined && si < l.secTop.length) {
+      for (let i = blockAt(l.blocks, l.secTop[si]); i < l.blocks.length && l.blocks[i].si <= si; i++) {
+        const b = l.blocks[i];
+        if (b.kind === 'day' && b.si === si && b.groups.some((g) => g.day === target.day)) {
+          y = b.top - 6;
+          break;
+        }
+      }
+    }
+    if (tile) {
+      // Keep the day header on top when the photo fits under it; otherwise bring the photo itself into view.
+      if (y === null || tile.y + tile.h > y + viewH - 24) y = tile.y - Math.max(48, (viewH - tile.h) / 3);
+      flashId = tile.a.id;
+      clearTimeout(flashTimer);
+      flashTimer = setTimeout(() => (flashId = null), 2400);
+    } else if (y === null) {
+      if (target.id !== undefined || target.day !== undefined || si === undefined || si >= l.secTop.length) return false;
+      y = l.secTop[si];
+    }
+    scroller.scrollTop = Math.max(0, y);
+    return true;
+  }
 
   const overscan = $derived(Math.max(600, viewH));
   const shown = $derived(visibleBlocks(lay.blocks, scrollTop - overscan, scrollTop + viewH + overscan));
@@ -388,8 +424,16 @@
           {#if s.subtitle}<span class="sub">{s.subtitle}</span>{/if}
         </div>
       {:else if b.kind === 'day'}
-        {#each b.groups as g (g.day + g.x)}
-          <div class="ghead" style:transform="translate({g.x}px, {b.top - headH}px)" style:height="{b.h}px" style:max-width="{Math.max(g.w, 120)}px">
+        {#each b.groups as g, gi (g.day + g.x)}
+          {@const next = b.groups[gi + 1]}
+          <!-- A day with one narrow picture: its label stops before the next day's label instead of running into it. -->
+          <div
+            class="ghead"
+            style:transform="translate({g.x}px, {b.top - headH}px)"
+            style:height="{b.h}px"
+            style:max-width="{next ? Math.max(next.x - g.x - 10, 40) : Math.max(g.w, 160)}px"
+            title={dayTitle(g.day)}
+          >
             {#if selection}
               <button class="gcheck" class:on={selection.allOf(g.ids)} onclick={() => groupToggle(g.ids)} aria-label="选择这一天"><Check size={12} strokeWidth={3} /></button>
             {/if}
@@ -403,6 +447,7 @@
           <div
             class="tile"
             class:sel
+            class:flash={flashId === a.id}
             role="button"
             tabindex="0"
             style:transform="translate({t.x}px, {t.y - headH}px)"
@@ -484,6 +529,10 @@
   .tile.sel .frame { transform: scale(.86); border-radius: 8px; }
   .compact .tile.sel .frame { transform: scale(.82); }
   .tile.sel { background: var(--accent-soft); }
+  /* The photo a jump landed on: a ring that fades out. */
+  .tile.flash::after { content: ''; position: absolute; inset: 0; border: 3px solid var(--accent); border-radius: inherit; pointer-events: none;
+    box-shadow: inset 0 0 0 1px rgba(0,0,0,.35); animation: flash 2.4s ease-out forwards; }
+  @keyframes flash { 0% { opacity: 0; } 8%, 70% { opacity: 1; } 100% { opacity: 0; } }
 
   .check { position: absolute; top: 6px; left: 6px; width: 22px; height: 22px; padding: 0; border-radius: 50%;
     border: 2px solid rgba(255,255,255,.9); background: rgba(0,0,0,.2); color: transparent; opacity: 0; transition: opacity .15s, background .15s; }

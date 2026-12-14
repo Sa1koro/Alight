@@ -11,6 +11,12 @@
   import Trash from '@lucide/svelte/icons/trash-2';
   import Smartphone from '@lucide/svelte/icons/smartphone';
   import Database from '@lucide/svelte/icons/database';
+  import Clapperboard from '@lucide/svelte/icons/clapperboard';
+  import MapIcon from '@lucide/svelte/icons/map';
+  import Archive from '@lucide/svelte/icons/archive';
+  import MapSettings from '$lib/MapSettings.svelte';
+  import MediaSettings from '$lib/MediaSettings.svelte';
+  import CacheSettings from '$lib/CacheSettings.svelte';
 
   let roots = $state<Root[]>([]);
   let status = $state<Status | null>(null);
@@ -161,11 +167,11 @@
   {#if storage}
     <section class="card">
       <h2><Database size={17} />数据存储位置</h2>
-      <p class="muted small">数据库和缩略图都放在这里（不含你的照片本身）。照片多时缩略图会占不少空间，可以迁到其他硬盘，最好是 SSD。</p>
+      <p class="muted small">数据库和缓存（缩略图、预览图、转码后的视频、地图）都放在这里，不含你的照片本身。照片多时缓存会占不少空间，可以迁到其他硬盘，最好是 SSD。</p>
       <div class="mono rpath store">{storage.dir}</div>
       <div class="stats tnum">
         <div><b>{fmtBytes(storage.db_bytes)}</b><span>数据库</span></div>
-        <div><b>{fmtBytes(storage.cache_bytes)}</b><span>缩略图 {storage.cache_files.toLocaleString()} 个</span></div>
+        <div><b>{fmtBytes(storage.cache_bytes)}</b><span>缓存 {storage.cache_files.toLocaleString()} 个文件</span></div>
         {#if storage.free_bytes !== null}<div><b>{fmtBytes(storage.free_bytes)}</b><span>这块盘剩余</span></div>{/if}
       </div>
       {#if storage.next_dir}
@@ -178,6 +184,21 @@
       {#if storeMsg && !storage.next_dir}<p class="muted small">{storeMsg}</p>{/if}
     </section>
   {/if}
+
+  <section class="card" id="cache">
+    <h2><Archive size={17} />缓存</h2>
+    <CacheSettings onchanged={() => api.storage().then((s) => (storage = s)).catch(() => {})} />
+  </section>
+
+  <section class="card" id="media">
+    <h2><Clapperboard size={17} />解码工具与视频</h2>
+    <MediaSettings />
+  </section>
+
+  <section class="card" id="map">
+    <h2><MapIcon size={17} />地图</h2>
+    <MapSettings />
+  </section>
 
   <section class="card">
     <h2>从 Eagle 导入</h2>
@@ -240,17 +261,13 @@
         <div><b>{status.counts.missing_files?.toLocaleString()}</b><span>已消失</span></div>
         <div><b>{status.counts.thumbs_failed?.toLocaleString()}</b><span>缩略图失败</span></div>
       </div>
-      <ul class="tools">
-        <li>ExifTool：{#if status.tools.exiftool}<span class="mono">{status.tools.exiftool}</span>{:else}<span class="bad">未找到</span>（拍摄时间只能从文件名推断）{/if}</li>
-        <li>FFmpeg：{#if status.tools.ffmpeg}<span class="mono">{status.tools.ffmpeg}</span>{:else}<span class="bad">未找到</span>（视频和 HEIC 没有缩略图）{/if}</li>
-      </ul>
     </section>
   {/if}
 </div>
 
 <style>
   .lead { max-width: 720px; line-height: 1.7; }
-  section { padding: 18px 20px; margin-top: 16px; max-width: 900px; }
+  section { padding: 18px 20px; margin-top: 16px; max-width: 900px; scroll-margin-top: 16px; }
   h2 { font-size: 15px; margin: 0 0 12px; display: flex; align-items: center; gap: 8px; }
   .add { display: flex; gap: 8px; margin: 8px 0 12px; }
   .add input { flex: 1; }
@@ -276,6 +293,5 @@
   .stats b { font-size: 18px; }
   .stats span { font-size: 12px; color: var(--muted); }
   .report { margin-top: 6px; }
-  .tools { padding-left: 18px; margin: 0; font-size: 13px; line-height: 1.9; word-break: break-all; }
   code { background: var(--panel-2); padding: 1px 6px; border-radius: 4px; font-size: 12px; }
 </style>
