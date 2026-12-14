@@ -139,6 +139,11 @@ async fn serve(args: Args) -> anyhow::Result<()> {
                 Ok(n) => tracing::info!("{n} thumbnails are waiting to be made again"),
                 Err(e) => tracing::warn!("thumbnail check failed: {e:#}"),
             }
+            match lib.resume_waiting_thumbs() {
+                Ok(true) => tracing::info!("thumbnails are waiting from an earlier run: continuing"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("thumbnail check failed: {e:#}"),
+            }
             if lib.thumb_retry_wanted() {
                 spawn_thumbnails(lib);
             }
@@ -297,8 +302,18 @@ fn spawn_pipeline(lib: AppState, only_roots: Option<Vec<i64>>) -> bool {
             Err(_) => lib.progress.error("索引过程中出现内部错误，请查看日志".into()),
         }
         lib.progress.finish();
+        task_done(&lib);
     });
     true
+}
+
+/// Call when a background task other than a thumbnail pass has ended. A thumbnail pass that was
+/// asked for while the task held the progress slot (cache cleared, rebuild) could not start
+/// then: start it now. Not after the user pressed stop; then it waits for the next start.
+pub(crate) fn task_done(lib: &AppState) {
+    if !lib.progress.cancelled() && lib.thumb_retry_wanted() {
+        spawn_thumbnails(lib.clone());
+    }
 }
 
 /// Notice thumbnails that are out of date (different FFmpeg) or lost (files deleted) and mark
