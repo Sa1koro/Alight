@@ -18,7 +18,7 @@ use crate::media::MediaClass;
 use crate::metadata::{self, ExifTool, Extracted};
 use crate::progress::Progress;
 use crate::scanner::{self, RootRef};
-use crate::{dedupe, paths, thumbs, volume};
+use crate::{dedupe, paths, thumbs, tools, volume};
 
 pub struct Library {
     pub dir: PathBuf,
@@ -283,7 +283,7 @@ impl Library {
         }
 
         // 4. Thumbnails.
-        self.make_thumbnails(&mut conn, &mounts)?;
+        self.thumbnail_stage(&mut conn, &mounts)?;
         lap("缩略图");
         if p.cancelled() {
             return Ok(());
@@ -674,8 +674,13 @@ impl Library {
         Ok(())
     }
 
-    fn make_thumbnails(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>) -> Result<()> {
+    /// Returns how many thumbnails were attempted.
+    fn make_thumbnails(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>) -> Result<usize> {
         let p = &self.progress;
+        let gone = self.mark_missing_thumbs_in(conn)?;
+        if gone > 0 {
+            p.note(format!("有 {gone} 个缩略图文件不见了，重新生成"));
+        }
         conn.execute(
             "UPDATE asset SET thumb_status = 'cloud' WHERE thumb_status = 'pending'
                AND primary_file_id IN (SELECT id FROM file WHERE cloud = 1)",
@@ -735,21 +740,212 @@ impl Library {
                 "有 {failed} 个文件没能生成缩略图，原因可以在设置的“解码工具”里查看"
             ));
         }
-        Ok(())
+        Ok(jobs.len())
     }
 
-    /// Only the thumbnail stage: used to retry failures after a decoder fix or a tool install.
+    /// Only the thumbnail stage: makes every thumbnail that is waiting (after a decoder change,
+    /// a cleared cache, a rebuild request or an earlier pass that did not finish).
     pub fn run_thumbnails(&self) -> Result<()> {
         let mut conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
-        self.make_thumbnails(&mut conn, &mounts)?;
-        if !self.progress.cancelled() {
-            conn.execute("DELETE FROM setting WHERE key = 'thumb_retry'", [])?;
+        let t = std::time::Instant::now();
+        let n = self.thumbnail_stage(&mut conn, &mounts)?;
+        if n > 0 && !self.progress.cancelled() {
+            self.progress.note(format!(
+                "重新生成了 {n} 个缩略图，用时 {:.1} 秒",
+                t.elapsed().as_secs_f64()
+            ));
         }
         Ok(())
     }
 
-    /// Whether a migration asked for earlier thumbnail failures to be retried.
+    /// Make the waiting thumbnails and settle the request for a pass (`want_thumb_pass`): it is
+    /// done when this ran to the end, it stays for the next start when the user cancelled, and
+    /// a request that came in while this was running (cache cleared, rebuild) is served at once.
+    fn thumbnail_stage(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>) -> Result<usize> {
+        const ASKED: &str = "SELECT EXISTS (SELECT 1 FROM setting WHERE key = 'thumb_retry')";
+        let mut asked: bool = conn.query_row(ASKED, [], |r| r.get(0))?;
+        let mut made = 0;
+        loop {
+            conn.execute("DELETE FROM setting WHERE key = 'thumb_retry'", [])?;
+            made += self.make_thumbnails(conn, mounts)?;
+            if self.progress.cancelled() {
+                if asked {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO setting (key, value) VALUES ('thumb_retry', '1')",
+                        [],
+                    )?;
+                }
+                return Ok(made);
+            }
+            asked = conn.query_row(ASKED, [], |r| r.get(0))?;
+            if !asked {
+                return Ok(made);
+            }
+        }
+    }
+
+    /// Ask for a background thumbnail pass (it is picked up now by the caller, or at the next
+    /// start), and tell clients that pictures they have cached may be out of date.
+    fn want_thumb_pass(conn: &Connection) -> Result<()> {
+        conn.execute(
+            "INSERT OR REPLACE INTO setting (key, value) VALUES ('thumb_retry', '1')",
+            [],
+        )?;
+        Self::bump_thumb_epoch(conn)
+    }
+
+    fn bump_thumb_epoch(conn: &Connection) -> Result<()> {
+        conn.execute(
+            "INSERT INTO setting (key, value) VALUES ('thumb_epoch', '1')
+             ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Goes up whenever thumbnails or previews were thrown away in bulk. Clients put it in image
+    /// addresses so the browser does not keep showing its cached copies of the old pictures.
+    pub fn thumb_epoch(&self) -> i64 {
+        self.conn()
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT CAST(value AS INTEGER) FROM setting WHERE key = 'thumb_epoch'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The previews (2048 px and full size) were removed or are about to be remade.
+    pub fn previews_changed(&self) -> Result<()> {
+        Self::bump_thumb_epoch(&self.conn()?)
+    }
+
+    /// The FFmpeg in use is not the one the thumbnails were made with (installed, upgraded,
+    /// another path chosen): pictures that go through FFmpeg as stills (HEIC, AVIF, JXL...) are
+    /// made again, because what FFmpeg returns for them depends on its version, and earlier
+    /// failures get another try. Returns how many were marked. Does nothing without FFmpeg.
+    pub fn decoder_check(&self) -> Result<usize> {
+        let Some(info) = tools::ffmpeg_info() else {
+            return Ok(0);
+        };
+        let conn = self.conn()?;
+        let last: Option<String> = conn
+            .query_row("SELECT value FROM setting WHERE key = 'thumb_decoder'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if last.as_deref() == Some(info.version.as_str()) {
+            return Ok(0);
+        }
+        let n = conn.execute(
+            "UPDATE asset SET thumb_status = 'pending', thumb_error = NULL
+             WHERE thumb_status = 'failed'
+                OR (thumb_status = 'ok' AND primary_file_id IN (SELECT id FROM file WHERE media_class = 'image_special'))",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO setting (key, value) VALUES ('thumb_decoder', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [&info.version],
+        )?;
+        if n > 0 {
+            Self::want_thumb_pass(&conn)?;
+            tracing::info!(
+                "FFmpeg is now {} (was {}): {n} thumbnails will be made again",
+                info.version,
+                last.as_deref().unwrap_or("not recorded")
+            );
+        }
+        Ok(n)
+    }
+
+    /// Thumbnails the index believes in but whose files are gone (the cache folder was deleted
+    /// by hand or cleaned by another program): mark them to be made again. Returns how many.
+    pub fn mark_missing_thumbs(&self) -> Result<usize> {
+        let mut conn = self.conn()?;
+        let n = self.mark_missing_thumbs_in(&mut conn)?;
+        if n > 0 {
+            Self::want_thumb_pass(&conn)?;
+        }
+        Ok(n)
+    }
+
+    /// Lists the cache folders once instead of asking the disk about every file.
+    fn mark_missing_thumbs_in(&self, conn: &mut Connection) -> Result<usize> {
+        let mut have: Vec<i64> = Vec::new();
+        if let Ok(subs) = std::fs::read_dir(self.cache_dir.join("thumbs")) {
+            for sub in subs.flatten() {
+                let Ok(files) = std::fs::read_dir(sub.path()) else {
+                    continue;
+                };
+                have.extend(files.flatten().filter_map(|f| {
+                    f.file_name()
+                        .to_str()
+                        .and_then(|n| n.strip_suffix(".jpg"))
+                        .and_then(|n| n.parse::<i64>().ok())
+                }));
+            }
+        }
+        have.sort_unstable();
+        let missing: Vec<i64> = {
+            let mut st = conn.prepare("SELECT id FROM asset WHERE thumb_status = 'ok'")?;
+            let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+            rows.filter_map(|r| r.ok())
+                .filter(|id| have.binary_search(id).is_err())
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction()?;
+        {
+            let mut st =
+                tx.prepare("UPDATE asset SET thumb_status = 'pending' WHERE id = ?1 AND thumb_status = 'ok'")?;
+            for id in &missing {
+                st.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(missing.len())
+    }
+
+    /// The thumbnail files were removed (cache cleared from the settings page): everything that
+    /// had one is waiting again. Returns how many.
+    pub fn thumbs_cleared(&self) -> Result<usize> {
+        let conn = self.conn()?;
+        let n = conn.execute(
+            "UPDATE asset SET thumb_status = 'pending' WHERE thumb_status = 'ok'",
+            [],
+        )?;
+        Self::want_thumb_pass(&conn)?;
+        Ok(n)
+    }
+
+    /// Make every thumbnail again, also the ones that look fine and the ones that failed. The old
+    /// files stay until they are replaced. Large previews are dropped and remade when next viewed.
+    pub fn rebuild_thumbs(&self) -> Result<usize> {
+        let conn = self.conn()?;
+        let n = conn.execute(
+            "UPDATE asset SET thumb_status = 'pending', thumb_error = NULL WHERE thumb_status IN ('ok', 'failed')",
+            [],
+        )?;
+        for sub in ["previews", "full"] {
+            let dir = self.cache_dir.join(sub);
+            if dir.is_dir() {
+                std::fs::remove_dir_all(&dir).with_context(|| format!("无法清空 {}", dir.display()))?;
+            }
+        }
+        Self::want_thumb_pass(&conn)?;
+        Ok(n)
+    }
+
+    /// Whether thumbnails are waiting for a background pass that was asked for (see
+    /// `want_thumb_pass`; a migration can ask too).
     pub fn thumb_retry_wanted(&self) -> bool {
         self.conn()
             .and_then(|c| {
@@ -887,7 +1083,15 @@ impl Library {
         let sub = if full { "full" } else { "previews" };
         let out = thumbs::cache_path(&self.cache_dir, sub, asset_id);
         let stamp = out.with_extension("key");
-        let key = row.thumb_key.clone().unwrap_or_default();
+        let mut key = row.thumb_key.clone().unwrap_or_default();
+        if row.class == MediaClass::ImageSpecial {
+            // These go through FFmpeg, and what it returns depends on its version (an old one
+            // gives a wrong picture for iPhone HEIC): a different FFmpeg means a new preview.
+            if let Some(info) = tools::ffmpeg_info() {
+                key.push_str("|ffmpeg ");
+                key.push_str(&info.version);
+            }
+        }
         if out.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|k| k == key) {
             return Ok(out);
         }

@@ -12,7 +12,7 @@ use alight_core::Library;
 use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -129,9 +129,20 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         }
         _ => {}
     }
-    // A migration may have asked for earlier thumbnail failures to be retried.
-    if lib.thumb_retry_wanted() && alight_core::tools::ffmpeg().is_some() {
-        spawn_thumbnails(lib.clone());
+    // Thumbnails that have to be made again: FFmpeg is not the one they were made with, their
+    // files were deleted, the cache was cleared, or an earlier pass did not finish.
+    {
+        let lib = lib.clone();
+        std::thread::spawn(move || {
+            match thumb_housekeeping(&lib) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("{n} thumbnails are waiting to be made again"),
+                Err(e) => tracing::warn!("thumbnail check failed: {e:#}"),
+            }
+            if lib.thumb_retry_wanted() {
+                spawn_thumbnails(lib);
+            }
+        });
     }
 
     let web_dir = args.web.clone().or_else(default_web_dir);
@@ -219,9 +230,14 @@ async fn status(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
         }))
     })
     .await?;
+    let l = lib.clone();
+    let thumb_epoch = blocking(move || Ok(l.thumb_epoch())).await?;
     Ok(Json(json!({
         "progress": lib.progress.snapshot(),
         "counts": counts,
+        // Changes when thumbnails or previews were thrown away in bulk: put it in image
+        // addresses (any query parameter) to get past copies the browser has cached.
+        "thumb_epoch": thumb_epoch,
         "tools": {
             "exiftool": alight_core::tools::exiftool().map(|p| p.display().to_string()),
             "ffmpeg": alight_core::tools::ffmpeg().map(|p| p.display().to_string()),
@@ -283,6 +299,12 @@ fn spawn_pipeline(lib: AppState, only_roots: Option<Vec<i64>>) -> bool {
         lib.progress.finish();
     });
     true
+}
+
+/// Notice thumbnails that are out of date (different FFmpeg) or lost (files deleted) and mark
+/// them to be made again. Returns how many were marked.
+pub(crate) fn thumb_housekeeping(lib: &Library) -> anyhow::Result<usize> {
+    Ok(lib.decoder_check()? + lib.mark_missing_thumbs()?)
 }
 
 /// Run only the thumbnail stage in the background. Returns whether it started.
@@ -648,16 +670,34 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
     Ok(Json(v))
 }
 
-fn jpeg_file(path: PathBuf) -> Response {
+/// A generated JPEG (thumbnail or preview). The browser may show its copy at once, but once the
+/// copy is a few minutes old it checks back (cheaply, by ETag), so a picture that was made again
+/// replaces the old one without anybody clearing the browser cache.
+fn jpeg_file(path: PathBuf, request: &HeaderMap) -> Response {
+    const CACHE: &str = "private, max-age=600, stale-while-revalidate=604800";
+    let Ok(md) = std::fs::metadata(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let modified = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let etag = format!("\"{modified:x}-{:x}\"", md.len());
+    let known = request
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim().trim_start_matches("W/") == etag));
+    let headers = [
+        (header::CONTENT_TYPE, "image/jpeg".to_string()),
+        (header::CACHE_CONTROL, CACHE.to_string()),
+        (header::ETAG, etag),
+    ];
+    if known {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
     match std::fs::read(&path) {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, "image/jpeg"),
-                (header::CACHE_CONTROL, "private, max-age=86400"),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Ok(bytes) => (headers, bytes).into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -668,11 +708,11 @@ static THUMB_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::Laz
     tokio::sync::Semaphore::new((cores * 3 / 4).clamp(4, 16))
 });
 
-async fn asset_thumb(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Response> {
+async fn asset_thumb(State(lib): State<AppState>, Path(id): Path<i64>, headers: HeaderMap) -> ApiResult<Response> {
     let _slot = THUMB_SLOTS.acquire().await?;
     let path = blocking(move || lib.thumb_now(id)).await?;
     Ok(match path {
-        Some(p) => jpeg_file(p),
+        Some(p) => jpeg_file(p, &headers),
         None => StatusCode::NOT_FOUND.into_response(),
     })
 }
@@ -713,7 +753,7 @@ async fn asset_view(
         return Ok(ServeFile::new(p).oneshot(req).await?.into_response());
     }
     let preview = blocking(move || lib.preview_sized(id, full)).await?;
-    Ok(jpeg_file(preview))
+    Ok(jpeg_file(preview, req.headers()))
 }
 
 async fn file_content(State(lib): State<AppState>, Path(id): Path<i64>, req: Request) -> ApiResult<Response> {

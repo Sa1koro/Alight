@@ -4,8 +4,9 @@
    - winget install OliverBetz.ExifTool
      winget install Gyan.FFmpeg
    - 或者把 exiftool.exe（含 exiftool_files 文件夹）和 ffmpeg.exe 放进本目录下的 tools 文件夹。
-   FFmpeg 需要 7.1 或更新的版本（更旧的读不了 iPhone 的 HEIC）。没装或版本太旧时，HEIC 和视频没有缩略图；
+   FFmpeg 请用最新的正式版（7.0 和更早的版本读不了 iPhone 的 HEIC）。没装或版本太旧时，HEIC 和视频没有缩略图；
    启动窗口里会有提示，浏览器打开 http://127.0.0.1:7878/api/tools 也能看到检测结果。
+   安装或升级 FFmpeg 后重新启动栖光（或在设置里点“重新检测”），受影响的缩略图会自动在后台重新生成。
 2. 双击 start.bat，浏览器会打开 http://127.0.0.1:7878
 3. 在「素材文件夹」里添加硬盘上的文件夹，点「扫描全部」。
 

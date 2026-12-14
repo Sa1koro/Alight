@@ -40,6 +40,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/tools", get(tools_info))
         .route("/api/thumbs/retry", post(retry_thumbs))
+        .route("/api/thumbs/rebuild", post(rebuild_thumbs))
         .route("/api/assets/{id}/thumb/retry", post(retry_one_thumb))
         .route("/api/cache", get(cache_info))
         .route("/api/cache/clear", post(cache_clear))
@@ -502,7 +503,9 @@ async fn get_settings(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
 }
 
 async fn put_settings(State(lib): State<AppState>, Json(patch): Json<Value>) -> ApiResult<Json<Value>> {
+    let l = lib.clone();
     let v = blocking(move || {
+        let lib = l;
         let c = lib.conn()?;
         // Merge, so a client can send only what it changed.
         let mut cur = serde_json::to_value(MediaSettings::load(&c)?)?;
@@ -524,7 +527,20 @@ async fn put_settings(State(lib): State<AppState>, Json(patch): Json<Value>) -> 
         settings_json(&lib)
     })
     .await?;
+    // Another FFmpeg may have been chosen.
+    after_decoder_change(lib).await?;
     Ok(Json(v))
+}
+
+/// Call after FFmpeg may have changed (another path, "detect again"): pictures whose result
+/// depends on the FFmpeg version, and earlier failures, are made again in the background.
+async fn after_decoder_change(lib: AppState) -> ApiResult<()> {
+    let l = lib.clone();
+    let marked = blocking(move || l.decoder_check()).await?;
+    if marked > 0 {
+        crate::spawn_thumbnails(lib);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -603,7 +619,13 @@ pub(crate) fn tools_json(lib: &Library, refresh: bool) -> Result<Value> {
 
 async fn tools_info(State(lib): State<AppState>, Query(q): Query<ToolsParams>) -> ApiResult<Json<Value>> {
     let refresh = flag(&q.refresh);
-    Ok(Json(blocking(move || tools_json(&lib, refresh)).await?))
+    let l = lib.clone();
+    let v = blocking(move || tools_json(&l, refresh)).await?;
+    if refresh {
+        // "Detect again" after installing or upgrading FFmpeg.
+        after_decoder_change(lib).await?;
+    }
+    Ok(Json(v))
 }
 
 /// Give failed thumbnails another try in the background.
@@ -611,7 +633,23 @@ async fn retry_thumbs(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
     let l = lib.clone();
     let reset = blocking(move || {
         tools::refresh();
-        l.retry_failed_thumbs()
+        // Recorded first, so the retry below is not counted a second time.
+        let changed = l.decoder_check()?;
+        Ok(l.retry_failed_thumbs()? + changed)
+    })
+    .await?;
+    let started = crate::spawn_thumbnails(lib);
+    Ok(Json(json!({ "reset": reset, "started": started })))
+}
+
+/// Make every thumbnail again in the background (the old ones stay visible until replaced) and
+/// drop the large previews, which are remade when a picture is next opened.
+async fn rebuild_thumbs(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let l = lib.clone();
+    let reset = blocking(move || {
+        tools::refresh();
+        l.decoder_check()?;
+        l.rebuild_thumbs()
     })
     .await?;
     let started = crate::spawn_thumbnails(lib);
@@ -657,9 +695,14 @@ struct ClearReq {
     kinds: Vec<String>,
 }
 
-/// Delete regenerable files from the library cache. Thumbnails are made again on demand.
+/// Delete regenerable files from the library cache. After clearing the thumbnails they are made
+/// again in the background straight away (and on demand for whatever is looked at meanwhile);
+/// the other kinds come back when they are next needed.
 async fn cache_clear(State(lib): State<AppState>, Json(b): Json<ClearReq>) -> ApiResult<Json<Value>> {
-    let v = blocking(move || {
+    let l = lib.clone();
+    let thumbs = b.kinds.iter().any(|k| k == "thumbs");
+    let mut v = blocking(move || {
+        let lib = l;
         let mut freed = 0u64;
         for kind in &b.kinds {
             if !CACHE_KINDS.iter().any(|(id, _)| id == kind) {
@@ -673,15 +716,17 @@ async fn cache_clear(State(lib): State<AppState>, Json(b): Json<ClearReq>) -> Ap
             if dir.is_dir() {
                 std::fs::remove_dir_all(&dir)?;
             }
-            if kind == "thumbs" {
-                lib.conn()?.execute(
-                    "UPDATE asset SET thumb_status = 'pending' WHERE thumb_status = 'ok'",
-                    [],
-                )?;
+            match kind.as_str() {
+                "thumbs" => {
+                    lib.thumbs_cleared()?;
+                }
+                "previews" | "full" => lib.previews_changed()?,
+                _ => {}
             }
         }
         Ok(json!({ "freed_bytes": freed }))
     })
     .await?;
+    v["regenerating"] = json!(thumbs && crate::spawn_thumbnails(lib));
     Ok(Json(v))
 }

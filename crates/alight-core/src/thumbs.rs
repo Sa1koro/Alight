@@ -247,26 +247,36 @@ fn orient(img: &mut DynamicImage, o: Option<i64>) {
     }
 }
 
+/// Whether a decoded picture of size `got` can be the photo itself, whose pixel size according
+/// to the metadata is `want`. An FFmpeg that cannot put a tiled HEIC together does not fail: it
+/// hands back another image stored in the file, a single 512 px tile or the grey HDR gain map /
+/// depth map (half size, dark, not rotated). Those must never become the thumbnail.
+fn is_whole_picture(got: Option<(u32, u32)>, want: Option<(u32, u32)>) -> bool {
+    let (Some((gw, gh)), Some((ww, wh))) = (got, want) else {
+        return true;
+    };
+    // Long sides, so a rotated result still matches.
+    let (got, want) = (gw.max(gh) as u64, ww.max(wh) as u64);
+    want < 64 || got * 3 >= want * 2
+}
+
 /// iPhone and camera HEIC / AVIF. FFmpeg puts the tiles together and applies the rotation stored
 /// in the file, so its output is shown as it is.
 fn decode_heif(src: &Source, edge: u32) -> Result<DynamicImage> {
     let mut why = Vec::new();
     match ffmpeg_still_bytes(src.path) {
         Ok(bytes) => {
-            // An FFmpeg older than 7.1 returns a single 512 px tile of a tiled image.
-            let got = jpeg_size(&bytes).map(|(w, h)| w.max(h)).unwrap_or(0);
-            let want = src.expect.map(|(w, h)| w.max(h)).unwrap_or(0);
-            let tile_only =
-                want >= 1024 && got.saturating_mul(2) < want && !tools::ffmpeg_info().is_some_and(|i| i.heif_tiles);
-            if tile_only {
-                why.push(format!(
-                    "FFmpeg 只解出了 {got} 像素的局部画面（原图 {want} 像素），版本太旧，请升级到 7.1 或更新"
-                ));
-            } else {
+            let got = jpeg_size(&bytes);
+            if is_whole_picture(got, src.expect) {
                 match jpeg_bytes(&bytes, edge) {
                     Ok(img) => return Ok(img),
                     Err(e) => why.push(format!("{e:#}")),
                 }
+            } else {
+                let ((gw, gh), (ww, wh)) = (got.unwrap_or_default(), src.expect.unwrap_or_default());
+                why.push(format!(
+                    "FFmpeg 交回来的不是照片本身，而是文件里 {gw}×{gh} 的局部或辅助图（原图 {ww}×{wh}）"
+                ));
             }
         }
         Err(e) => why.push(format!("{e:#}")),
@@ -407,6 +417,25 @@ fn ffmpeg_frame(path: &Path, edge: u32, seek: bool) -> Result<DynamicImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_images_are_not_the_photo() {
+        let photo = Some((4032, 3024));
+        assert!(is_whole_picture(Some((4032, 3024)), photo));
+        assert!(is_whole_picture(Some((3024, 4032)), photo), "rotated by the decoder");
+        assert!(is_whole_picture(Some((4000, 3000)), photo), "cropped a little");
+        assert!(
+            !is_whole_picture(Some((2016, 1512)), photo),
+            "HDR gain map (FFmpeg 7.0)"
+        );
+        assert!(!is_whole_picture(Some((768, 576)), photo), "depth map");
+        assert!(!is_whole_picture(Some((512, 512)), photo), "one tile");
+        assert!(
+            is_whole_picture(Some((512, 512)), None),
+            "size unknown: nothing to compare with"
+        );
+        assert!(is_whole_picture(None, photo));
+    }
 
     #[test]
     fn radiance_magic_alias() {
