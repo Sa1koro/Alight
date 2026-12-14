@@ -203,6 +203,7 @@ async fn move_storage(State(lib): State<AppState>, Json(b): Json<MoveStorage>) -
             lib.progress.error(format!("迁移库目录失败：{e:#}"));
         }
         lib.progress.finish();
+        crate::task_done(&lib);
     });
     Ok(Json(json!({ "started": true })))
 }

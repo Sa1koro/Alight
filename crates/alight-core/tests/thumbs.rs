@@ -160,3 +160,57 @@ fn another_ffmpeg_redoes_what_depends_on_it() {
     assert!(f.lib.thumb_retry_wanted());
     assert_eq!(f.lib.decoder_check().unwrap(), 0, "only once per FFmpeg");
 }
+
+#[test]
+fn a_request_made_during_a_pass_is_not_lost() {
+    let f = setup();
+    f.lib.rebuild_thumbs().unwrap();
+    let c = f.lib.conn().unwrap();
+    let first: String = c
+        .query_row("SELECT value FROM setting WHERE key = 'thumb_retry'", [], |r| r.get(0))
+        .unwrap();
+    // Somebody asks again (as if during the pass): the stored value changes, so a pass that
+    // began with the first value does not take this request back.
+    f.lib.rebuild_thumbs().unwrap();
+    let second: String = c
+        .query_row("SELECT value FROM setting WHERE key = 'thumb_retry'", [], |r| r.get(0))
+        .unwrap();
+    assert_ne!(first, second);
+    let taken = c
+        .execute("DELETE FROM setting WHERE key = 'thumb_retry' AND value = ?1", [&first])
+        .unwrap();
+    assert_eq!(taken, 0);
+    assert!(f.lib.thumb_retry_wanted());
+}
+
+#[test]
+fn thumbnails_left_waiting_by_an_older_version_are_resumed() {
+    let f = setup();
+    assert!(!f.lib.resume_waiting_thumbs().unwrap(), "nothing is waiting");
+
+    // What the older "clear cache" left behind: files gone, rows waiting, no request stored.
+    std::fs::remove_dir_all(f.lib.cache_dir.join("thumbs")).unwrap();
+    let c = f.lib.conn().unwrap();
+    c.execute("UPDATE asset SET thumb_status = 'pending'", []).unwrap();
+    assert!(!f.lib.thumb_retry_wanted());
+    assert_eq!(
+        f.lib.mark_missing_thumbs().unwrap(),
+        0,
+        "not what the missing-file check looks for"
+    );
+
+    // While files still wait for their metadata (a scan stopped early), leave it to that scan.
+    c.execute("UPDATE file SET meta_status = 'pending' WHERE id = 1", [])
+        .unwrap();
+    assert!(!f.lib.resume_waiting_thumbs().unwrap());
+    assert!(!f.lib.thumb_retry_wanted());
+    c.execute("UPDATE file SET meta_status = 'ok' WHERE id = 1", [])
+        .unwrap();
+
+    assert!(f.lib.resume_waiting_thumbs().unwrap());
+    assert!(f.lib.thumb_retry_wanted());
+    pass(&f.lib);
+    assert_eq!(thumb_files(&f.lib).len(), 3);
+    assert!(!f.lib.thumb_retry_wanted());
+    assert!(!f.lib.resume_waiting_thumbs().unwrap());
+}

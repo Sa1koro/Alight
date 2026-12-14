@@ -759,40 +759,82 @@ impl Library {
         Ok(())
     }
 
-    /// Make the waiting thumbnails and settle the request for a pass (`want_thumb_pass`): it is
-    /// done when this ran to the end, it stays for the next start when the user cancelled, and
-    /// a request that came in while this was running (cache cleared, rebuild) is served at once.
+    /// Make the waiting thumbnails and settle the request for a pass (`ask_thumb_pass`). The
+    /// request is only taken back once a pass that started after it ran to the end, so it is
+    /// still there at the next start when the user cancelled or the program was closed half way,
+    /// and a request that comes in while this is running (cache cleared, rebuild) is served
+    /// by another round right away.
     fn thumbnail_stage(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>) -> Result<usize> {
-        const ASKED: &str = "SELECT EXISTS (SELECT 1 FROM setting WHERE key = 'thumb_retry')";
-        let mut asked: bool = conn.query_row(ASKED, [], |r| r.get(0))?;
         let mut made = 0;
         loop {
-            conn.execute("DELETE FROM setting WHERE key = 'thumb_retry'", [])?;
+            // The request counter as it is before the round.
+            let asked: Option<String> = conn
+                .query_row("SELECT value FROM setting WHERE key = 'thumb_retry'", [], |r| r.get(0))
+                .optional()?;
             made += self.make_thumbnails(conn, mounts)?;
             if self.progress.cancelled() {
-                if asked {
-                    conn.execute(
-                        "INSERT OR REPLACE INTO setting (key, value) VALUES ('thumb_retry', '1')",
-                        [],
-                    )?;
-                }
                 return Ok(made);
             }
-            asked = conn.query_row(ASKED, [], |r| r.get(0))?;
-            if !asked {
+            if let Some(asked) = &asked {
+                conn.execute("DELETE FROM setting WHERE key = 'thumb_retry' AND value = ?1", [asked])?;
+            }
+            let again: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM setting WHERE key = 'thumb_retry')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !again {
                 return Ok(made);
             }
         }
     }
 
-    /// Ask for a background thumbnail pass (it is picked up now by the caller, or at the next
-    /// start), and tell clients that pictures they have cached may be out of date.
-    fn want_thumb_pass(conn: &Connection) -> Result<()> {
+    /// Ask for a background thumbnail pass. Whoever asks starts it if nothing else is running;
+    /// otherwise it is started when the running task ends, or at the next start. Each request
+    /// changes the stored value, so a pass can tell whether it began before or after it.
+    fn ask_thumb_pass(conn: &Connection) -> Result<()> {
         conn.execute(
-            "INSERT OR REPLACE INTO setting (key, value) VALUES ('thumb_retry', '1')",
+            "INSERT INTO setting (key, value) VALUES ('thumb_retry', '1')
+             ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
             [],
         )?;
+        Ok(())
+    }
+
+    /// `ask_thumb_pass`, and tell clients that pictures they have cached may be out of date.
+    fn want_thumb_pass(conn: &Connection) -> Result<()> {
+        Self::ask_thumb_pass(conn)?;
         Self::bump_thumb_epoch(conn)
+    }
+
+    /// Thumbnails are waiting although the index is otherwise complete: an older version cleared
+    /// the cache without asking for a pass, or a pass that nobody had asked for by name was cut
+    /// short. Ask for the pass. Nothing is asked while files on connected drives still wait for
+    /// their metadata (a scan that was stopped early): the next scan makes those thumbnails, and
+    /// made now they might need redoing once the orientation is known.
+    pub fn resume_waiting_thumbs(&self) -> Result<bool> {
+        let conn = self.conn()?;
+        let mounts = self.refresh_volumes(&conn)?;
+        if mounts.is_empty() {
+            return Ok(false);
+        }
+        let online = mounts.keys().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+        let waiting: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM asset a JOIN file f ON f.id = a.primary_file_id
+                                WHERE a.thumb_status = 'pending' AND f.state = 'present' AND f.cloud = 0
+                                  AND f.volume_id IN ({online}))
+                    AND NOT EXISTS (SELECT 1 FROM file
+                                    WHERE state = 'present' AND meta_status = 'pending' AND cloud = 0
+                                      AND media_class NOT IN ('sidecar') AND volume_id IN ({online}))"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        if waiting {
+            Self::ask_thumb_pass(&conn)?;
+        }
+        Ok(waiting)
     }
 
     fn bump_thumb_epoch(conn: &Connection) -> Result<()> {
