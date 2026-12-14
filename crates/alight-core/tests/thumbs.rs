@@ -200,12 +200,16 @@ fn thumbnails_left_waiting_by_an_older_version_are_resumed() {
     );
 
     // While files still wait for their metadata (a scan stopped early), leave it to that scan.
-    c.execute("UPDATE file SET meta_status = 'pending' WHERE id = 1", [])
-        .unwrap();
-    assert!(!f.lib.resume_waiting_thumbs().unwrap());
-    assert!(!f.lib.thumb_retry_wanted());
-    c.execute("UPDATE file SET meta_status = 'ok' WHERE id = 1", [])
-        .unwrap();
+    // That only holds where ExifTool is installed: without it the metadata waits for good and
+    // is no reason to hold thumbnails back. The test machine may or may not have ExifTool.
+    if alight_core::tools::exiftool().is_some() {
+        c.execute("UPDATE file SET meta_status = 'pending' WHERE id = 1", [])
+            .unwrap();
+        assert!(!f.lib.resume_waiting_thumbs().unwrap());
+        assert!(!f.lib.thumb_retry_wanted());
+        c.execute("UPDATE file SET meta_status = 'ok' WHERE id = 1", [])
+            .unwrap();
+    }
 
     assert!(f.lib.resume_waiting_thumbs().unwrap());
     assert!(f.lib.thumb_retry_wanted());

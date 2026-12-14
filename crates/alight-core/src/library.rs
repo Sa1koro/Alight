@@ -811,7 +811,8 @@ impl Library {
     /// the cache without asking for a pass, or a pass that nobody had asked for by name was cut
     /// short. Ask for the pass. Nothing is asked while files on connected drives still wait for
     /// their metadata (a scan that was stopped early): the next scan makes those thumbnails, and
-    /// made now they might need redoing once the orientation is known.
+    /// made now they might need redoing once the orientation is known. Without ExifTool the
+    /// metadata waits for good, so that is no reason to hold the thumbnails back.
     pub fn resume_waiting_thumbs(&self) -> Result<bool> {
         let conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
@@ -819,18 +820,27 @@ impl Library {
             return Ok(false);
         }
         let online = mounts.keys().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
-        let waiting: bool = conn.query_row(
+        let mut waiting: bool = conn.query_row(
             &format!(
                 "SELECT EXISTS (SELECT 1 FROM asset a JOIN file f ON f.id = a.primary_file_id
                                 WHERE a.thumb_status = 'pending' AND f.state = 'present' AND f.cloud = 0
-                                  AND f.volume_id IN ({online}))
-                    AND NOT EXISTS (SELECT 1 FROM file
-                                    WHERE state = 'present' AND meta_status = 'pending' AND cloud = 0
-                                      AND media_class NOT IN ('sidecar') AND volume_id IN ({online}))"
+                                  AND f.volume_id IN ({online}))"
             ),
             [],
             |r| r.get(0),
         )?;
+        if waiting && tools::exiftool().is_some() {
+            let scan_unfinished: bool = conn.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM file
+                                    WHERE state = 'present' AND meta_status = 'pending' AND cloud = 0
+                                      AND media_class NOT IN ('sidecar') AND volume_id IN ({online}))"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            waiting = !scan_unfinished;
+        }
         if waiting {
             Self::ask_thumb_pass(&conn)?;
         }
