@@ -1,3 +1,5 @@
+import { live } from './live.svelte';
+
 export type Month = { month: string; count: number };
 export type TimelineAsset = {
   id: number;
@@ -58,6 +60,8 @@ export type Folder = { vol: number; dir: string; name: string; count: number; co
 export type Status = {
   progress: Progress;
   counts: Record<string, number>;
+  /** Goes up when thumbnails or previews were thrown away in bulk. Missing on an older server. */
+  thumb_epoch?: number;
   tools: { exiftool: string | null; ffmpeg: string | null };
 };
 export type Root = {
@@ -250,10 +254,18 @@ export const mapApi = {
 };
 export const tileUrl = '/api/map/tiles/{z}/{x}/{y}';
 
-export const thumbUrl = (id: number) => `/api/assets/${id}/thumb`;
-export const viewUrl = (id: number) => `/api/assets/${id}/view`;
+/**
+ * Pictures the server generates carry its thumbnail epoch in their address. The server ignores it;
+ * it is there for the browser, which keeps pictures for a while: after thumbnails were made again
+ * the address is a new one, so the old copy is not shown. These read `live.epoch`, so anything
+ * rendered with them follows a change by itself.
+ */
+const stamped = (url: string) => `${url}${url.includes('?') ? '&' : '?'}e=${live.epoch}`;
+export const thumbUrl = (id: number) => stamped(`/api/assets/${id}/thumb`);
+/** `attempt` only makes the address a new one, to ask again after a failed load. */
+export const viewUrl = (id: number, attempt = 0) => stamped(`/api/assets/${id}/view${attempt ? `?r=${attempt}` : ''}`);
 /** Original resolution as JPEG, for formats whose normal view is a reduced preview (RAW, HEIC...). */
-export const viewFullUrl = (id: number) => `/api/assets/${id}/view?size=full`;
+export const viewFullUrl = (id: number) => stamped(`/api/assets/${id}/view?size=full`);
 export const fileUrl = (id: number) => `/api/files/${id}/content`;
 
 export function fmtBytes(n: number): string {
@@ -451,7 +463,17 @@ export const media = {
   save: (patch: Partial<MediaSettings>) => send<MediaSettings>('PUT', '/api/settings/media', patch),
   tools: (refresh = false) => req<ToolsInfo>('/api/tools' + (refresh ? '?refresh=1' : '')),
   retryThumbs: () => post<{ reset: number; started: boolean }>('/api/thumbs/retry'),
+  /**
+   * Make every thumbnail again in the background. The old ones stay until they are replaced; the
+   * large previews are dropped and come back when a picture is next opened. `started` is false
+   * when another task is running, and the thumbnails then wait for it.
+   */
+  rebuildThumbs: () => post<{ reset: number; started: boolean }>('/api/thumbs/rebuild'),
   cache: () => req<CacheInfo>('/api/cache'),
-  /** Removes regenerable files from the library folder (never anything on the media drives). */
-  clearCache: (kinds: string[]) => post<{ freed_bytes: number }>('/api/cache/clear', { kinds })
+  /**
+   * Removes regenerable files from the library folder (never anything on the media drives).
+   * After clearing thumbnails the server makes them again in the background: `regenerating` says
+   * whether that started now (missing on an older server, which makes them when they are looked at).
+   */
+  clearCache: (kinds: string[]) => post<{ freed_bytes: number; regenerating?: boolean }>('/api/cache/clear', { kinds })
 };

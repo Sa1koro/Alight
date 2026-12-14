@@ -180,7 +180,7 @@
       const n = p.cluster ? p.point_count : 1;
       const node = document.createElement('button');
       node.className = 'pmark' + (n > 1 ? ' multi' : '');
-      node.innerHTML = `<img src="${thumbUrl(cover)}" alt="" loading="lazy">` + (n > 1 ? `<span>${p.point_count_abbreviated}</span>` : '');
+      node.innerHTML = `<img src="${thumbUrl(cover)}" data-id="${cover}" alt="" loading="lazy">` + (n > 1 ? `<span>${p.point_count_abbreviated}</span>` : '');
       node.onclick = (e) => {
         e.stopPropagation();
         if (p.cluster) openCluster(p.cluster_id, n);
@@ -196,6 +196,17 @@
       }
     }
   }
+
+  // The markers are plain DOM, not template: when thumbnails were made again, their pictures are
+  // pointed at the new addresses by hand.
+  $effect(() => {
+    live.epoch;
+    for (const m of markers.values()) {
+      const im = m.getElement().querySelector('img') as HTMLImageElement | null;
+      const url = im?.dataset.id ? thumbUrl(Number(im.dataset.id)) : null;
+      if (im && url && im.getAttribute('src') !== url) im.src = url;
+    }
+  });
 
   async function openCluster(clusterId: number, n: number) {
     panel = { total: n, loading: true };

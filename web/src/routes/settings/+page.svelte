@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, fmtBytes, type Root, type Status, type EagleReport, type StorageInfo } from '$lib/api';
+  import { api, fmtBytes, type Root, type EagleReport, type StorageInfo } from '$lib/api';
   import { ui, setTheme, toast } from '$lib/ui.svelte';
   import { live } from '$lib/live.svelte';
+  import { server, refreshStatus } from '$lib/server.svelte';
   import Plus from '@lucide/svelte/icons/plus';
   import HardDrive from '@lucide/svelte/icons/hard-drive';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
@@ -19,7 +20,7 @@
   import CacheSettings from '$lib/CacheSettings.svelte';
 
   let roots = $state<Root[]>([]);
-  let status = $state<Status | null>(null);
+  const status = $derived(server.status);
   let path = $state('');
   let msg = $state('');
 
@@ -28,8 +29,9 @@
   let storeMsg = $state('');
   async function refresh() {
     api.storage().then((s) => (storage = s)).catch(() => {});
+    refreshStatus();
     try {
-      [roots, status] = await Promise.all([api.roots(), api.status()]);
+      roots = await api.roots();
     } catch (e) {
       msg = String(e);
     }
@@ -37,7 +39,6 @@
   onMount(() => {
     refresh();
     const t = setInterval(() => {
-      api.status().then((s) => (status = s)).catch(() => {});
       // A small library copies faster than one poll, so watch the storage card directly after a move.
       if (storeMsg && !storage?.next_dir) api.storage().then((s) => (storage = s)).catch(() => {});
     }, 1500);
@@ -64,6 +65,11 @@
     msg = '';
     const r = await api.scan(root).catch((e) => ((msg = String(e)), null));
     if (r && !r.started) msg = '已经在扫描或执行其他任务，请等它结束';
+    refreshStatus();
+  }
+  async function stop() {
+    await api.cancel().catch((e) => toast(String(e), 'error'));
+    refreshStatus();
   }
   async function moveStorage() {
     storeMsg = '';
@@ -72,6 +78,7 @@
     try {
       await api.moveStorage(p);
       storeMsg = '正在复制，进度显示在上方的扫描进度里。';
+      refreshStatus();
     } catch (e) {
       storeMsg = String(e);
     }
@@ -143,7 +150,7 @@
     </div>
     <div class="scan">
       {#if running}
-        <button onclick={() => api.cancel()}><Square size={14} />停止</button>
+        <button onclick={stop}><Square size={14} />停止</button>
         <div class="prog">
           <div class="st"><LoaderCircle size={14} class="spin" />{status?.progress.stage}{#if pct !== null}<span class="muted tnum"> {status?.progress.done.toLocaleString()} / {status?.progress.total.toLocaleString()}</span>{/if}</div>
           {#if pct !== null}<div class="bar"><span style:width="{pct}%"></span></div>{/if}

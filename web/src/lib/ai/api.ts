@@ -115,7 +115,8 @@ export const ai = {
 };
 
 export const aiImageUrl = (id: number, edge?: number) => `/api/ai/assets/${id}/image${edge ? `?edge=${edge}` : ''}`;
-export const thumb = (id: number) => `/api/assets/${id}/thumb`;
+// The shared helper adds the thumbnail epoch, so remade thumbnails replace the browser's copies.
+export { thumbUrl as thumb } from '../api';
 
 export const purposeLabel: Record<string, string> = {
   social: '多平台文案',
