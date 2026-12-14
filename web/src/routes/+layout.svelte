@@ -5,7 +5,7 @@
   import { onMount } from 'svelte';
   import Viewer from '$lib/Viewer.svelte';
   import { viewer } from '$lib/viewer-state.svelte';
-  import { server, watchStatus } from '$lib/server.svelte';
+  import { server, watchStatus, stageName } from '$lib/server.svelte';
   import { nav, isActive } from '$lib/nav';
   import { ui, initUi, setTheme, toasts, save } from '$lib/ui.svelte';
   import { chrome, typing } from '$lib/chrome.svelte';
@@ -100,7 +100,7 @@
     { v: 'dark', label: '深色', icon: Moon },
     { v: 'light', label: '浅色', icon: Sun }
   ] as const;
-  const stageShort = $derived(status?.progress.stage ?? '');
+  const stageShort = $derived(status ? stageName(status.progress) : '');
 </script>
 
 <svelte:window onkeydown={onkey} />

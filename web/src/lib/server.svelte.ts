@@ -1,10 +1,17 @@
 // What the server says it is doing (`/api/status`): asked for in one place, shared by everything
 // that shows it (sidebar, settings, buttons that have to wait for a running task).
-import { api, type Status } from './api';
+import { api, type Progress, type Status } from './api';
 import { live } from './live.svelte';
 import { save } from './ui.svelte';
 
 export const server = $state<{ status: Status | null }>({ status: null });
+
+/**
+ * What a running task is doing, in the server's words. Between taking its turn and naming its
+ * first stage a task reports "idle" (a few seconds on a big library, while it lists what there is
+ * to do): that is shown as getting ready.
+ */
+export const stageName = (p: Progress) => (p.stage && p.stage !== 'idle' ? p.stage : '准备开始');
 
 let watching = false;
 let timer: ReturnType<typeof setTimeout> | undefined;

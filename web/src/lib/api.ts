@@ -466,14 +466,15 @@ export const media = {
   /**
    * Make every thumbnail again in the background. The old ones stay until they are replaced; the
    * large previews are dropped and come back when a picture is next opened. `started` is false
-   * when another task is running, and the thumbnails then wait for it.
+   * when another task is running: the server then starts the pass when that task ends.
    */
   rebuildThumbs: () => post<{ reset: number; started: boolean }>('/api/thumbs/rebuild'),
   cache: () => req<CacheInfo>('/api/cache'),
   /**
    * Removes regenerable files from the library folder (never anything on the media drives).
    * After clearing thumbnails the server makes them again in the background: `regenerating` says
-   * whether that started now (missing on an older server, which makes them when they are looked at).
+   * whether that started now (false: another task is running and the pass starts when it ends;
+   * missing on an older server, which makes them when they are looked at).
    */
   clearCache: (kinds: string[]) => post<{ freed_bytes: number; regenerating?: boolean }>('/api/cache/clear', { kinds })
 };

@@ -4,7 +4,7 @@
   import { onMount } from 'svelte';
   import { media, fmtBytes, ApiError, type CacheInfo } from './api';
   import { toast } from './ui.svelte';
-  import { server, refreshStatus } from './server.svelte';
+  import { server, refreshStatus, stageName } from './server.svelte';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
 
@@ -28,8 +28,8 @@
   });
 
   // The scan, a thumbnail pass or a copy of the library: one background task at a time. Thumbnails
-  // are not cleared or made again while one runs: the server would only queue the request, and
-  // clearing under a running thumbnail pass throws its work away.
+  // are not cleared or made again while one runs: the server would only queue the request until
+  // the task ends, and clearing under a running thumbnail pass throws its work away.
   const task = $derived(server.status?.progress.running ? server.status.progress : null);
   const running = $derived(!!task);
   // The sizes change while thumbnails are made: count again when the task ends.
@@ -55,8 +55,9 @@
       let text = `已清空，释放了 ${fmtBytes(r.freed_bytes)}`;
       if (kind === 'thumbs') {
         if (r.regenerating) text += '，正在后台重新生成缩略图';
-        // Another task got in first: the thumbnails are still made when looked at, the rest waits.
-        else if (r.regenerating === false) text += '。现在有其他任务在运行，缩略图先在浏览时生成；任务结束后没有自动补齐的话，点一次“重新生成”';
+        // Another task got in first. The server starts the pass when that task ends, unless it is
+        // stopped by hand; until then thumbnails are made as they are looked at.
+        else if (r.regenerating === false) text += '。现在有其他任务在运行，等它正常结束后会自动重新生成缩略图';
       }
       toast(text);
       // Thumbnails and previews get new addresses, and a background pass may have started.
@@ -78,11 +79,9 @@
       // No count here: `reset` leaves out thumbnails that were already waiting (after a clear, say),
       // which the same pass makes too. The progress line has the real numbers.
       const r = await media.rebuildThumbs();
-      toast(
-        r.started
-          ? '已开始在后台重新生成全部缩略图'
-          : '现在有其他任务在运行，缩略图已排队等待重新生成。任务结束后没有自动开始的话，请再点一次'
-      );
+      // Not started: another task got in first, and the server starts the pass when it ends
+      // (unless it is stopped by hand; then at the next start of the program).
+      toast(r.started ? '已开始在后台重新生成全部缩略图' : '现在有其他任务在运行，等它正常结束后会自动开始重新生成全部缩略图');
       refreshStatus();
       await load();
       onchanged?.();
@@ -110,7 +109,7 @@
           {#if waits && task}
             <div class="task small">
               <LoaderCircle size={13} class="spin" />
-              <span>后台正在{task.stage}{#if task.total}{' '}<span class="tnum">{task.done.toLocaleString()} / {task.total.toLocaleString()}</span>{/if}，结束后才能清空或重新生成</span>
+              <span>后台正在{stageName(task)}{#if task.total}{' '}<span class="tnum">{task.done.toLocaleString()} / {task.total.toLocaleString()}</span>{/if}，结束后才能清空或重新生成</span>
             </div>
           {/if}
         </div>

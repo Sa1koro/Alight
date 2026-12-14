@@ -3,7 +3,7 @@
   import { api, fmtBytes, type Root, type EagleReport, type StorageInfo } from '$lib/api';
   import { ui, setTheme, toast } from '$lib/ui.svelte';
   import { live } from '$lib/live.svelte';
-  import { server, refreshStatus } from '$lib/server.svelte';
+  import { server, refreshStatus, stageName } from '$lib/server.svelte';
   import Plus from '@lucide/svelte/icons/plus';
   import HardDrive from '@lucide/svelte/icons/hard-drive';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
@@ -152,7 +152,7 @@
       {#if running}
         <button onclick={stop}><Square size={14} />停止</button>
         <div class="prog">
-          <div class="st"><LoaderCircle size={14} class="spin" />{status?.progress.stage}{#if pct !== null}<span class="muted tnum"> {status?.progress.done.toLocaleString()} / {status?.progress.total.toLocaleString()}</span>{/if}</div>
+          <div class="st"><LoaderCircle size={14} class="spin" />{status ? stageName(status.progress) : ''}{#if pct !== null}<span class="muted tnum"> {status?.progress.done.toLocaleString()} / {status?.progress.total.toLocaleString()}</span>{/if}</div>
           {#if pct !== null}<div class="bar"><span style:width="{pct}%"></span></div>{/if}
         </div>
       {:else}
