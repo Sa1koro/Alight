@@ -54,6 +54,21 @@ export type Progress = {
 };
 export type Facet = { value: string; label: string; count: number };
 export type Folder = { vol: number; dir: string; name: string; count: number; cover: number | null; online?: boolean };
+export type DuplicateStack = {
+  id: number;
+  asset_id: number | null;
+  folder: string;
+  files: { file_id: number; name: string; size: number; group_id: number | null; sidecar: boolean }[];
+  online: boolean;
+  blocked: string | null;
+  suggested_keep: boolean;
+};
+export type DuplicateGroup = { id: number; stacks: DuplicateStack[]; bytes: number };
+export type DuplicatePage = { total: number; wasted_bytes: number; groups: DuplicateGroup[] };
+export type MapPoint = [number, number, number];
+export type MapBounds = [number, number, number, number];
+export type MapOverview = { count: number; bounds: MapBounds | null; points: MapPoint[] | null };
+export type MapCluster = { cover: number; lat: number; lon: number; count: number; cell: string };
 
 export type Status = {
   progress: Progress;
@@ -101,8 +116,8 @@ export const api = {
   facets: (q = '') => req<Record<string, Facet[]>>(`/api/facets?${q}`),
   folders: (q = '') => req<{ children: Folder[]; here: number }>(`/api/folders?${q}`),
   list: (q = '') => req<{ total: number; items: (TimelineAsset & { name: string | null })[] }>(`/api/assets?${q}`),
-  brief: (ids: number[]) =>
-    req<TimelineAsset[]>('/api/assets/brief', {
+  brief: (ids: number[], q = '') =>
+    req<TimelineAsset[]>('/api/assets/brief' + (q ? `?${q}` : ''), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ ids })
@@ -125,9 +140,14 @@ export const api = {
   moveStorage: (path: string) =>
     req('/api/storage/move', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path }) }),
   cancel: () => req('/api/scan/cancel', { method: 'POST' }),
-  duplicates: (offset = 0) => req<any>(`/api/duplicates?offset=${offset}&limit=100`),
-  /** [id, lat, lon]; pass coord=gcj02 for map sources that use the shifted Chinese coordinates. */
-  mapPoints: (q = '') => req<[number, number, number][]>(`/api/map/points?${q}`),
+  duplicates: (offset = 0) => req<DuplicatePage>(`/api/duplicates?stacked=true&offset=${offset}&limit=100`),
+  mapOverview: (q: string, signal: AbortSignal) => req<MapOverview | MapPoint[]>(`/api/map/points?overview=1&${q}`, { signal }),
+  mapClusters: (q: string, bounds: MapBounds, zoom: number, signal: AbortSignal) =>
+    req<MapCluster[]>(`/api/map/points?view=${bounds.join(',')}&zoom=${zoom}&${q}`, { signal }),
+  mapIds: (q: string, within: MapBounds | string) => {
+    const scope = typeof within === 'string' ? `cell=${encodeURIComponent(within)}` : `view=${within.join(',')}`;
+    return req<number[]>(`/api/map/points?${scope}&${q}`);
+  },
   importEagle: (path: string, dry_run: boolean) =>
     req<EagleReport>('/api/import/eagle', {
       method: 'POST',
@@ -202,6 +222,9 @@ export type MapOffline = {
   name: string;
   path: string;
   format: string;
+  coord?: 'wgs84' | 'gcj02';
+  scheme?: 'tms' | 'xyz';
+  source?: string | null;
   min_zoom: number | null;
   max_zoom: number | null;
   bytes: number;
@@ -214,6 +237,7 @@ export type MapOffline = {
 export type MapConfig = {
   /** A preset id, 'custom', or 'offline:<name>'. */
   source: string;
+  tile_version?: string;
   url_template: string;
   key: string;
   /** '' = follow the system proxy, 'direct' = none, or http://… / socks5://… */
@@ -239,7 +263,7 @@ export type MapConfig = {
 export type MapPatch = Partial<Pick<MapConfig, 'source' | 'url_template' | 'key' | 'proxy' | 'custom_coord'>>;
 export type MapTest = { ok: boolean; ms: number; bytes: number; error: string | null };
 export const mapApi = {
-  config: () => req<MapConfig>('/api/map/config'),
+  config: (lite = false) => req<MapConfig>(`/api/map/config${lite ? '?lite=1' : ''}`),
   save: (patch: MapPatch) => send<MapConfig>('PUT', '/api/map/config', patch),
   /** Fetch one tile with the saved settings, or with `patch` to try settings before saving them. */
   test: (patch: MapPatch = {}) => send<MapTest>('POST', '/api/map/test', patch),
@@ -365,11 +389,18 @@ export const ops = {
   /** What is set aside in the quarantine folders right now, measured on the connected drives. */
   quarantine: () => req<QuarantineView>('/api/quarantine'),
   /** Plan emptying the quarantine. Nothing is deleted until `executePurge`. */
-  planPurge: (o: { op_ids?: number[]; all?: boolean; include_unverified?: boolean }) => post<OpView>('/api/ops/purge', o),
+  planPurge: (o: PurgeScope & { include_unverified?: boolean }) => post<OpView>('/api/ops/purge', o),
   /** Deletes the planned files for good. Only call after the user has explicitly confirmed. */
   executePurge: (id: number) => post<OpView>(`/api/ops/${id}/execute`, { confirm_permanent_delete: true })
 };
 
+/** A stack filter narrows the chosen batches. Leave it out for whole batches. */
+export type PurgeScope = { op_ids?: number[]; all?: boolean; stack_keys?: string[] };
+export type QuarantineStack = {
+  key: string;
+  files: { name: string; path: string; size: number }[];
+  bytes: number;
+};
 export type QuarantineBatch = {
   /** The operation that put the files there; null for a folder this library does not know. */
   op_id: number | null;
@@ -385,6 +416,8 @@ export type QuarantineBatch = {
   /** False when a drive holding part of the batch is not connected. */
   online: boolean;
   dirs: string[];
+  /** Connected batches on servers with support for selecting individual stacks. */
+  stacks?: QuarantineStack[];
 };
 export type QuarantineView = {
   files: number;

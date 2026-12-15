@@ -6,10 +6,10 @@
   //
   // The picture is laid out from its pixel size rather than by CSS fitting, and zooming changes the
   // element's real size instead of a transform scale, so it stays sharp at any zoom in every browser.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { api, org, viewUrl, viewFullUrl, thumbUrl, fileUrl, fmtBytes, fmtDuration, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
-  import { viewer, closeViewer, leaveViewer, step, neighbour } from './viewer-state.svelte';
+  import { viewer, closeViewer as close, leaveViewer as leave, step, neighbour } from './viewer-state.svelte';
   import { filter } from './filter.svelte';
   import { chrome } from './chrome.svelte';
   import { live } from './live.svelte';
@@ -95,40 +95,42 @@
   const offline = $derived(!!primary && !primary.online);
   const zoomable = $derived(!isMotion && !offline && !error && !imgErr);
 
-  function close() {
+  // Closing through browser Back also has to refresh a filtered list. A save can finish
+  // after the viewer has closed, in which case there is no later close to wait for.
+  onDestroy(() => {
     if (viewer.dirty) live.tick++;
-    closeViewer();
+  });
+  function saved() {
+    if (viewer.id === null) live.tick++;
+    else viewer.dirty = true;
   }
   function go(d: number) {
     step(d);
-  }
-  /** Leave for another page (and let it refresh if something was edited here). */
-  function leave(target: string) {
-    if (viewer.dirty) live.tick++;
-    leaveViewer(target);
   }
 
   // ---- organising ----
   async function setFavorite(on: boolean) {
     if (!a) return;
-    a.favorite = on;
-    viewer.dirty = true;
+    const asset = a;
+    asset.favorite = on;
     try {
-      await org.update([a.id], { favorite: on });
+      await org.update([asset.id], { favorite: on });
+      saved();
     } catch (e) {
-      a.favorite = !on;
+      asset.favorite = !on;
       toast(String(e), 'error');
     }
   }
   async function setRating(r: number) {
     if (!a) return;
-    const old = a.rating;
-    a.rating = r === old ? 0 : r;
-    viewer.dirty = true;
+    const asset = a;
+    const old = asset.rating;
+    asset.rating = r === old ? 0 : r;
     try {
-      await org.update([a.id], { rating: a.rating });
+      await org.update([asset.id], { rating: asset.rating });
+      saved();
     } catch (e) {
-      a.rating = old;
+      asset.rating = old;
       toast(String(e), 'error');
     }
   }
@@ -143,7 +145,7 @@
     }
   }
   async function reloadDetail() {
-    viewer.dirty = true;
+    saved();
     const cur = viewer.id;
     if (cur === null) return;
     const d = await api.asset(cur).catch(() => null);

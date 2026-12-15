@@ -1,53 +1,161 @@
 <script lang="ts">
-  import { ops, fmtBytes, opKindLabel, opStatusLabel, itemStatusLabel, actionLabel, type OpView } from './api';
+  import { onDestroy } from 'svelte';
+  import { ApiError, ops, fmtBytes, opKindLabel, opStatusLabel, itemStatusLabel, actionLabel, type OpView } from './api';
   import Sheet from './Sheet.svelte';
   import ArrowRight from '@lucide/svelte/icons/corner-down-right';
 
   let { plan, onclose }: { plan: OpView; onclose: (changed: boolean) => void } = $props();
   // svelte-ignore state_referenced_locally
-  let view = $state<OpView>(plan);
-  let busy = $state(false);
+  let view = $state.raw<OpView>(plan);
+  let action = $state<'execute' | 'undo' | null>(null);
+  const busy = $derived(action !== null);
+  let closing = $state(false);
+  let unknown = $state(false);
   let error = $state('');
   let changed = false;
   let shown = $state(500);
+  let progress = $state(0);
+  let total = $state(0);
+  let alive = true;
+  let hasProgress = true;
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  onDestroy(() => { alive = false; });
 
-  async function run(f: () => Promise<OpView>) {
-    busy = true;
-    error = '';
-    // Cross-drive copies can take a long time; show per-file progress meanwhile.
-    const poll = setInterval(async () => {
-      try {
-        const v = await ops.get(view.id);
-        if (busy) view = { ...v, problems: view.problems };
-      } catch {}
-    }, 1000);
-    try {
-      const problems = view.problems;
-      view = await f();
-      if (!view.problems.length) view.problems = problems;
-      changed = true;
-    } catch (e) {
-      error = String(e);
+  // Undo creates a separate journal. Find it once, then poll only its counters.
+  type Run = { original: number; id: number | null };
+  function updateProgress(p: { files: number; done: number; failed: number; skipped?: number }) {
+    total = p.files;
+    progress = p.done + p.failed + (p.skipped ?? 0);
+  }
+  async function countsFor(run: Run) {
+    if (run.id === null) {
+      const undo = (await ops.list()).find((o) => o.undo_of === run.original && (o.status === 'running' || o.status === 'planned'));
+      if (undo) run.id = undo.id;
+      return undo;
     }
-    clearInterval(poll);
-    busy = false;
+    if (hasProgress) {
+      try {
+        const p = await ops.progress(run.id);
+        if (typeof p?.done === 'number') return p;
+      } catch (e) {
+        if (!(e instanceof ApiError && (e.status === 404 || e.status === 405))) throw e;
+      }
+      // Servers predating /progress expose counts on their operation list.
+      hasProgress = false;
+    }
+    return (await ops.list()).find((o) => o.id === run.id);
+  }
+
+  function show(result: OpView) {
+    // The journal omits files that were excluded while planning.
+    view = result.problems.length ? result : { ...result, problems: view.problems };
+    changed = true;
+  }
+
+  async function run(kind: 'execute' | 'undo') {
+    if (busy || closing || unknown || isPurge) return;
+    if (kind === 'undo' ? !canUndo : view.status !== 'planned' || !view.items.length) return;
+    const job: Run = { original: view.id, id: kind === 'undo' ? null : view.id };
+    action = kind;
+    error = '';
+    progress = 0;
+    total = kind === 'undo' ? (counts.done ?? 0) : view.items.length;
+    let polling = true;
+    // Wait for the previous poll before scheduling another. Slow drives must not
+    // accumulate requests or let late results overwrite a subsequent undo.
+    const poll = async () => {
+      let delay = 1000;
+      while (polling && alive) {
+        await sleep(delay);
+        if (!polling || !alive) return;
+        const start = performance.now();
+        const p = await countsFor(job).catch(() => null);
+        if (!polling || !alive) return;
+        delay = Math.max(1000, (performance.now() - start) * 5);
+        if (p) updateProgress(p);
+      }
+    };
+    void poll();
+    try {
+      const result = await (kind === 'undo' ? ops.undo(job.original) : ops.execute(job.original));
+      if (alive) show(result);
+    } catch (e) {
+      polling = false;
+      await recover(job, e);
+    } finally {
+      polling = false;
+      action = null;
+    }
+  }
+
+  // A lost HTTP response does not mean the operation stopped. Reconcile the
+  // journal before enabling any actions. Never resubmit an operation here.
+  async function recover(job: Run, cause: unknown) {
+    const refused = cause instanceof ApiError && cause.status !== 0;
+    error = '正在核对操作记录…';
+    let misses = 0;
+    let checks = 0;
+    while (alive) {
+      try {
+        checks++;
+        const p = await countsFor(job).catch(() => null);
+        // The POST may still be waiting for the operation lock, before the
+        // server marks the plan running or creates an undo journal.
+        if (!refused && checks < 3 && (p?.status === 'planned' || job.id === null)) {
+          await sleep(1500);
+          continue;
+        }
+        if (p?.status === 'running' && !refused) {
+          updateProgress(p);
+          misses = 0;
+        } else {
+          const latest = await ops.get(job.id ?? job.original);
+          if (latest.status === 'planned') {
+            if (!refused || job.id !== job.original) break;
+            error = String(cause);
+            return;
+          }
+          if (latest.status !== 'running') {
+            if (!refused && job.id === null && latest.status !== 'undone') break;
+            show(latest);
+            error = refused ? String(cause) : '';
+            return;
+          }
+          if (refused) break;
+          misses = 0;
+        }
+      } catch {
+        if (++misses >= 5) break;
+      }
+      await sleep(1500);
+    }
+    unknown = true;
+    changed = true;
+    error = `无法确认操作 #${job.id ?? job.original} 的结果，请在操作记录中查看。`;
   }
   async function cancel() {
-    if (view.status === 'planned') await ops.discard(view.id).catch(() => {});
+    if (busy || closing) return;
+    closing = true;
+    if (!unknown && view.status === 'planned') await ops.discard(view.id).catch(() => {});
     onclose(changed);
   }
   const copies = $derived(view.items.filter((i) => i.action === 'copy').length);
   const isPurge = $derived(view.kind === 'purge');
   // The server says whether anything is left to put back; older servers do not, so fall back to the status.
-  const canUndo = $derived(view.undoable ?? ((view.status === 'done' || view.status === 'partial') && view.kind !== 'undo'));
-  const progress = $derived(view.items.filter((i) => i.status !== 'planned' && i.status !== 'in_progress').length);
+  const canUndo = $derived(!isPurge && (view.undoable ?? ((view.status === 'done' || view.status === 'partial') && view.kind !== 'undo')));
+  const statusLabel = $derived(busy ? (action === 'undo' ? '撤销中' : '执行中') : unknown ? '结果待核对' : opStatusLabel[view.status] ?? view.status);
   const counts = $derived(
     view.items.reduce((m, i) => ((m[i.status] = (m[i.status] ?? 0) + 1), m), {} as Record<string, number>)
   );
 </script>
 
-<Sheet title="{opKindLabel[view.kind] ?? view.kind} · {opStatusLabel[view.status] ?? view.status}" onclose={() => (view.status === 'planned' ? cancel() : onclose(changed))} dismissable={!busy} width={860}>
-  {#if isPurge && view.status === 'planned'}
+<Sheet title="{opKindLabel[view.kind] ?? view.kind} · {statusLabel}" onclose={cancel} dismissable={!busy && !closing} width={860}>
+  {#if busy}
+    <div class="prog"><span style:width="{total ? (progress / total) * 100 : 0}%"></span></div>
+    <p class="muted small tnum" role="status">已处理 {progress.toLocaleString()} / {total.toLocaleString()} 个文件</p>
+  {:else if unknown}
+    <p class="bad" role="alert">{error}</p>
+  {:else if isPurge && view.status === 'planned'}
     <!-- Deleting for good is only ever confirmed on the quarantine page, from a plan made at that moment. -->
     <p class="lead">
       这是一份还没有执行的隔离区清理计划，列出了当时打算永久删除的 <b>{view.items.length.toLocaleString()}</b> 个文件（{fmtBytes(view.total_bytes)}）。
@@ -69,10 +177,7 @@
     </p>
   {/if}
 
-  {#if busy && view.items.length}
-    <div class="prog"><span style:width="{(progress / view.items.length) * 100}%"></span></div>
-    <p class="muted small tnum">{progress.toLocaleString()} / {view.items.length.toLocaleString()}</p>
-  {/if}
+  {#if error && !unknown}<p class="bad" role="alert">{error}</p>{/if}
 
   {#if view.problems.length}
     <details open class="problems">
@@ -93,7 +198,7 @@
           {#if it.dst}
             <div class="mono muted dst"><ArrowRight size={12} /> {#if it.action && it.action !== 'rename'}<span class="act">{actionLabel[it.action] ?? it.action}</span>{/if}{it.dst}</div>
           {/if}
-          {#if view.status !== 'planned'}
+          {#if !busy && !unknown && view.status !== 'planned'}
             <span class="st st-{it.status}">{itemStatusLabel[it.status] ?? it.status}</span>
             {#if it.error}<span class="warn small">{it.error}</span>{/if}
           {/if}
@@ -105,22 +210,24 @@
     {/if}
   {/if}
 
-  {#if error}<p class="bad">{error}</p>{/if}
-
   {#snippet footer()}
-    {#if isPurge && view.status === 'planned'}
+    {#if closing}
+      <button disabled>关闭中…</button>
+    {:else if busy}
+      <button class="primary" disabled>{action === 'undo' ? '撤销中…' : '执行中…'}</button>
+    {:else if unknown || view.status === 'running'}
+      <button onclick={cancel}>关闭</button>
+    {:else if isPurge && view.status === 'planned'}
       <button onclick={cancel}>取消这份计划</button>
       <a class="btn primary" href="/quarantine" onclick={cancel}>去隔离区</a>
     {:else if view.status === 'planned'}
-      <button onclick={cancel} disabled={busy}>取消</button>
-      <button class="primary" onclick={() => run(() => ops.execute(view.id))} disabled={busy || !view.items.length}>
-        {busy ? '执行中…' : '确认执行'}
-      </button>
+      <button onclick={cancel}>取消</button>
+      <button class="primary" onclick={() => run('execute')} disabled={!view.items.length}>确认执行</button>
     {:else}
       {#if canUndo}
-        <button onclick={() => run(() => ops.undo(view.id))} disabled={busy}>撤销</button>
+        <button onclick={() => run('undo')}>撤销</button>
       {/if}
-      <button class="primary" onclick={() => onclose(changed)}>完成</button>
+      <button class="primary" onclick={cancel}>完成</button>
     {/if}
   {/snippet}
 </Sheet>

@@ -24,7 +24,21 @@ use crate::db::now;
 use crate::library::Library;
 use crate::ops::{self, OpView, Problem, QUARANTINE_DIR};
 use crate::scanner::fmt_time;
-use crate::{paths, volume};
+use crate::{fsops, paths, volume};
+
+#[derive(Serialize, Debug, Clone)]
+pub struct QuarantineFile {
+    pub name: String,
+    pub path: String,
+    pub size: i64,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct QuarantineStack {
+    pub key: String,
+    pub files: Vec<QuarantineFile>,
+    pub bytes: i64,
+}
 
 #[derive(Serialize, Debug, Clone)]
 pub struct QuarantineBatch {
@@ -42,6 +56,7 @@ pub struct QuarantineBatch {
     /// False when a drive holding part of this batch is not connected.
     pub online: bool,
     pub dirs: Vec<String>,
+    pub stacks: Vec<QuarantineStack>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -88,6 +103,56 @@ struct QDir {
     odd: Vec<PathBuf>,
 }
 
+struct IndexedFile {
+    asset_id: Option<i64>,
+    size: i64,
+}
+
+/// Ordinary quarantines keep the file row. Copies set aside by a cross-drive
+/// move or undo share their file ID with the live file on the other drive.
+#[derive(Default)]
+struct StackIndex(BTreeMap<i64, BTreeMap<String, IndexedFile>>);
+
+impl StackIndex {
+    fn load(conn: &Connection) -> Result<Self> {
+        let mut st = conn.prepare(
+            "SELECT volume_id, rel_path, asset_id, size FROM file WHERE state = 'quarantined'
+             UNION ALL
+             SELECT i.volume_id, i.aside_rel, f.asset_id, i.size
+             FROM operation_item i JOIN operation o ON o.id = i.operation_id LEFT JOIN file f ON f.id = i.file_id
+             WHERE i.action = 'copy' AND i.status = 'done' AND o.status != 'undone' AND i.aside_rel IS NOT NULL
+             UNION ALL
+             SELECT i.dst_volume_id, i.aside_dst_rel, f.asset_id, i.size
+             FROM operation_item i LEFT JOIN file f ON f.id = i.file_id
+             WHERE i.action = 'uncopy' AND i.status = 'done' AND i.aside_dst_rel IS NOT NULL",
+        )?;
+        let mut index = Self::default();
+        let mut rows = st.query([])?;
+        while let Some(row) = rows.next()? {
+            let file = IndexedFile {
+                asset_id: row.get(2)?,
+                size: row.get(3)?,
+            };
+            index.0.entry(row.get(0)?).or_default().insert(row.get(1)?, file);
+        }
+        Ok(index)
+    }
+
+    fn key(&self, batch: &str, vid: i64, rel: &str) -> String {
+        match self
+            .0
+            .get(&vid)
+            .and_then(|files| files.get(rel))
+            .and_then(|f| f.asset_id)
+        {
+            Some(id) => format!("{batch}:asset:{id}"),
+            // Unknown files stay individually selectable. Their identity does
+            // not depend on traversal order or a drive's current letter.
+            None => format!("{batch}:file:{vid}:{}", blake3::hash(rel.as_bytes())),
+        }
+    }
+}
+
 fn walk_batch(mount: &Path, dir: &Path) -> (Vec<QFile>, Vec<PathBuf>) {
     let mut files = Vec::new();
     let mut odd = Vec::new();
@@ -125,6 +190,22 @@ fn batch_name(rel: &str) -> Option<&str> {
     parts.next()
 }
 
+fn owned_manifest(path: &Path, operation: i64) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        app: String,
+        operation: i64,
+    }
+    if !std::fs::symlink_metadata(path).is_ok_and(|md| md.is_file() && !volume::is_cloud_placeholder(&md)) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    serde_json::from_reader::<_, Manifest>(std::io::BufReader::new(file))
+        .is_ok_and(|m| m.app == "Alight" && m.operation == operation)
+}
+
 /// The path really is inside a quarantine batch folder.
 fn inside_quarantine(rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
@@ -139,10 +220,6 @@ fn inside_quarantine(rel: &str) -> bool {
 enum Check {
     Verified,
     Unverified(String),
-}
-
-fn on_disk_with_size(path: &Path, size: i64) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() as i64 == size)
 }
 
 impl Library {
@@ -207,7 +284,23 @@ impl Library {
             vols: Vec<i64>,
             dirs: Vec<String>,
             online: bool,
+            stacks: BTreeMap<String, QuarantineStack>,
         }
+        impl Acc {
+            fn add_file(&mut self, key: String, rel: &str, path: String, size: i64) {
+                let stack = self.stacks.entry(key.clone()).or_insert_with(|| QuarantineStack {
+                    key,
+                    files: Vec::new(),
+                    bytes: 0,
+                });
+                let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
+                stack.files.push(QuarantineFile { name, path, size });
+                stack.bytes += size;
+                self.bytes += size;
+                self.files += 1;
+            }
+        }
+        let index = StackIndex::load(&conn)?;
         let mut batches: BTreeMap<String, Acc> = BTreeMap::new();
         let mut per_vol: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
         for d in self.quarantine_dirs(&conn, &mounts)? {
@@ -218,9 +311,13 @@ impl Library {
                 vols: vec![],
                 dirs: vec![],
                 online: true,
+                stacks: BTreeMap::new(),
             });
-            acc.files += d.files.len() as i64;
-            acc.bytes += bytes;
+            for f in &d.files {
+                let key = index.key(&d.name, d.volume_id, &f.rel);
+                let path = self.mount_path(&mounts, d.volume_id, &f.rel);
+                acc.add_file(key, &f.rel, path, f.size);
+            }
             acc.vols.push(d.volume_id);
             acc.dirs.push(d.dir.display().to_string());
             let v = per_vol.entry(d.volume_id).or_default();
@@ -228,31 +325,26 @@ impl Library {
             v.1 += bytes;
         }
         // Drives that are not connected: only what the index remembers.
-        {
-            let mut st = conn.prepare("SELECT volume_id, rel_path, size FROM file WHERE state = 'quarantined'")?;
-            let rows = st.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-            })?;
-            for row in rows {
-                let (vid, rel, size) = row?;
-                if mounts.contains_key(&vid) {
-                    continue;
-                }
-                let Some(name) = batch_name(&rel) else { continue };
+        for (&vid, files) in &index.0 {
+            if mounts.contains_key(&vid) {
+                continue;
+            }
+            for (rel, file) in files {
+                let Some(name) = batch_name(rel) else { continue };
                 let acc = batches.entry(name.to_string()).or_insert(Acc {
                     files: 0,
                     bytes: 0,
                     vols: vec![],
                     dirs: vec![],
                     online: false,
+                    stacks: BTreeMap::new(),
                 });
                 acc.online = false;
-                acc.files += 1;
-                acc.bytes += size;
+                acc.add_file(index.key(name, vid, rel), rel, rel.clone(), file.size);
                 acc.vols.push(vid);
                 let v = per_vol.entry(vid).or_default();
                 v.0 += 1;
-                v.1 += size;
+                v.1 += file.size;
             }
         }
 
@@ -288,6 +380,7 @@ impl Library {
                 volume_label: acc.vols.iter().map(|v| label_of(*v)).collect::<Vec<_>>().join("、"),
                 online: acc.online,
                 dirs: acc.dirs,
+                stacks: acc.stacks.into_values().collect(),
             });
         }
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.name.cmp(&a.name)));
@@ -318,141 +411,140 @@ impl Library {
         vid: i64,
         rel: &str,
     ) -> Result<(Option<i64>, Check)> {
-        let present_copy = |file_id: Option<i64>, fallback: Option<(i64, String)>, size: i64| -> Result<Check> {
-            let row: Option<(i64, String, String)> = match file_id {
-                Some(id) => conn
-                    .query_row("SELECT volume_id, rel_path, state FROM file WHERE id = ?1", [id], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })
-                    .optional()?,
-                None => None,
-            };
-            let (cvid, crel) = match row {
-                Some((v, rel, state)) if state == "present" => (v, rel),
-                Some(_) => return Ok(Check::Unverified("另一份已不在原来的位置".into())),
-                None => match fallback {
-                    Some(x) => x,
-                    None => return Ok(Check::Unverified("索引里找不到另一份".into())),
-                },
-            };
-            let Some(m) = mounts.get(&cvid) else {
-                return Ok(Check::Unverified("另一份在没有连接的硬盘上，现在无法确认".into()));
-            };
-            Ok(if on_disk_with_size(&paths::join(m, &crel), size) {
-                Check::Verified
-            } else {
-                Check::Unverified("另一份已经找不到或大小不对".into())
-            })
-        };
-
         // The file in quarantine, to tell whether it still is what an operation put there.
         let here = mounts.get(&vid).map(|m| paths::join(m, rel));
         const REPLACED: &str = "这个文件放进隔离区之后被改动过，无法确认别处还有相同的一份";
 
         // 1. A duplicate that was quarantined: an identical file must still be in the library.
-        let row: Option<(i64, Option<String>, i64, String)> = conn
+        let row: Option<(i64, Option<String>, i64, String, bool)> = conn
             .query_row(
-                "SELECT id, content_hash, size, mtime FROM file
+                "SELECT id, content_hash, size, mtime, media_class = 'sidecar' FROM file
                  WHERE volume_id = ?1 AND rel_path = ?2 AND state = 'quarantined'",
                 params![vid, rel],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        if let Some((id, hash, size, mtime)) = row {
-            // Its fingerprint in the index only says something while the file itself is untouched.
-            if !here.as_ref().is_some_and(|p| ops::unchanged(p, size, &mtime).is_none()) {
+        if let Some((id, hash, size, mtime, sidecar)) = row {
+            let Some(path) = here.as_ref() else {
+                return Ok((Some(id), Check::Unverified("所在硬盘没有连接".into())));
+            };
+            if ops::unchanged(path, size, &mtime).is_some()
+                || !std::fs::symlink_metadata(path).is_ok_and(|md| md.is_file() && !volume::is_cloud_placeholder(&md))
+            {
                 return Ok((Some(id), Check::Unverified(REPLACED.into())));
             }
-            let Some(hash) = hash else {
-                return Ok((
-                    Some(id),
-                    Check::Unverified("没有内容指纹，无法确认还有相同的文件".into()),
-                ));
+            let Ok(actual) = fsops::hash_file(path) else {
+                return Ok((Some(id), Check::Unverified("无法读取文件的内容指纹".into())));
             };
-            let mut st = conn.prepare(
-                "SELECT volume_id, rel_path, size, mtime FROM file WHERE content_hash = ?1 AND state = 'present' AND id != ?2",
-            )?;
-            let others: Vec<(i64, String, i64, String)> = st
-                .query_map(params![hash, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<Result<_, _>>()?;
-            let mut offline = false;
-            for (ovid, orel, osize, omtime) in &others {
-                match mounts.get(ovid) {
-                    // Unchanged since it was hashed, so it still is the same content.
-                    Some(m) if ops::unchanged(&paths::join(m, orel), *osize, omtime).is_none() => {
-                        return Ok((Some(id), Check::Verified));
-                    }
-                    Some(_) => {}
-                    None => offline = true,
-                }
+            if hash.as_ref().is_some_and(|hash| hash != &actual) {
+                return Ok((Some(id), Check::Unverified(REPLACED.into())));
             }
-            let why = if offline {
-                "相同的另一份在没有连接的硬盘上，现在无法确认"
-            } else if others.is_empty() {
-                "资料库里已经没有和它相同的文件了，这可能是最后一份"
-            } else {
-                "相同的另一份已经被改动或找不到了，这可能是最后一份"
+            let result = match ops::copy_problem(conn, mounts, &HashSet::new(), size, &actual, sidecar)? {
+                Some(reason) => Check::Unverified(reason.into()),
+                None => Check::Verified,
             };
-            return Ok((Some(id), Check::Unverified(why.into())));
+            return Ok((Some(id), result));
         }
 
-        // 2. The original of a cross-drive move: the verified copy must still exist.
-        type ItemRow = (Option<i64>, Option<i64>, String, i64);
+        // 2. Cross-drive moves and their undo. Both files must still match the
+        // original copy's hash. Older undo records kept it only on the copy row.
+        type ItemRow = (Option<i64>, Option<i64>, String, i64, Option<String>);
         let copy: Option<ItemRow> = conn
             .query_row(
-                "SELECT file_id, dst_volume_id, dst_rel, size FROM operation_item
-                 WHERE volume_id = ?1 AND aside_rel = ?2 AND action = 'copy' AND status = 'done'",
+                "SELECT file_id, dst_volume_id, dst_rel, size, hash FROM operation_item
+                 WHERE volume_id = ?1 AND aside_rel = ?2 AND action = 'copy' AND status = 'done'
+                 UNION ALL
+                 SELECT u.file_id, u.volume_id, u.dst_rel, u.size, COALESCE(c.hash, u.hash)
+                 FROM operation_item u JOIN operation o ON o.id = u.operation_id
+                 LEFT JOIN operation_item c ON c.operation_id = o.undo_of AND c.action = 'copy'
+                   AND c.volume_id = u.volume_id AND c.aside_rel = u.src_rel
+                   AND c.dst_volume_id = u.dst_volume_id AND c.dst_rel = u.aside_rel
+                 WHERE u.dst_volume_id = ?1 AND u.aside_dst_rel = ?2 AND u.action = 'uncopy' AND u.status = 'done'",
                 params![vid, rel],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        if let Some((file_id, dvid, drel, size)) = copy {
-            if !here.as_ref().is_some_and(|p| on_disk_with_size(p, size)) {
-                return Ok((None, Check::Unverified(REPLACED.into())));
-            }
-            return Ok((None, present_copy(file_id, dvid.map(|v| (v, drel)), size)?));
+        let unverified = |why: &str| Ok((None, Check::Unverified(why.into())));
+        let Some((file_id, dvid, drel, size, hash)) = copy else {
+            return unverified("不是这个资料库放进隔离区的文件，无法确认来源");
+        };
+        let Some(hash) = hash else {
+            return unverified("复制日志缺少内容指纹，无法确认还有相同的文件");
+        };
+        if !here.as_ref().is_some_and(|p| fsops::matches_hash(p, size, &hash)) {
+            return unverified(REPLACED);
         }
 
-        // 3. The copy left over after undoing a cross-drive move: the original was put back.
-        let uncopy: Option<ItemRow> = conn
+        // Follow later moves using the live index when available.
+        let indexed: Option<(i64, String, String)> = conn
             .query_row(
-                "SELECT file_id, volume_id, dst_rel, size FROM operation_item
-                 WHERE dst_volume_id = ?1 AND aside_dst_rel = ?2 AND action = 'uncopy' AND status = 'done'",
-                params![vid, rel],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                "SELECT volume_id, rel_path, state FROM file WHERE id = ?1",
+                [file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some((file_id, ovid, orel, size)) = uncopy {
-            if !here.as_ref().is_some_and(|p| on_disk_with_size(p, size)) {
-                return Ok((None, Check::Unverified(REPLACED.into())));
-            }
-            return Ok((None, present_copy(file_id, ovid.map(|v| (v, orel)), size)?));
+        let (other_vid, other_rel) = match indexed {
+            Some((v, rel, state)) if state == "present" => (v, rel),
+            Some(_) => return unverified("另一份已不在原来的位置"),
+            None => match dvid {
+                Some(v) => (v, drel),
+                None => return unverified("索引里找不到另一份"),
+            },
+        };
+        let Some(mount) = mounts.get(&other_vid) else {
+            return unverified("另一份在没有连接的硬盘上，现在无法确认");
+        };
+        if inside_quarantine(&other_rel) || !fsops::matches_hash(&paths::join(mount, &other_rel), size, &hash) {
+            return unverified("另一份已被改动或无法核对内容指纹");
         }
-
-        Ok((
-            None,
-            Check::Unverified("不是这个资料库放进隔离区的文件，无法确认来源".into()),
-        ))
+        Ok((None, Check::Verified))
     }
 
     /// Plan permanently deleting quarantined files. Nothing is touched; the returned plan lists
     /// every file and its size, and `problems` lists what was left out and why.
     pub fn plan_purge(&self, req: &PurgeRequest) -> Result<OpView> {
+        self.plan_purge_filtered(req, None)
+    }
+
+    /// Keys always narrow the request, even with `all`. An explicit empty
+    /// selection is distinct from a legacy request for entire batches.
+    pub fn plan_purge_stacks(&self, req: &PurgeRequest, keys: &[String]) -> Result<OpView> {
+        if keys.is_empty() {
+            bail!("请选择要清理的素材");
+        }
+        self.plan_purge_filtered(req, Some(keys))
+    }
+
+    fn plan_purge_filtered(&self, req: &PurgeRequest, keys: Option<&[String]>) -> Result<OpView> {
         let mut conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
         let wanted: HashSet<String> = req.op_ids.iter().map(|i| i.to_string()).collect();
-        if !req.all && wanted.is_empty() {
+        if !req.all && wanted.is_empty() && keys.is_none() {
             bail!("请选择要清理的批次");
         }
+        let selected: HashSet<&str> = keys.unwrap_or_default().iter().map(String::as_str).collect();
+        let index = keys.map(|_| StackIndex::load(&conn)).transpose()?;
+        let mut unmatched = selected.clone();
         let mut problems = Vec::new();
         // (volume, file, index row, warning)
         let mut chosen: Vec<(i64, QFile, Option<i64>, Option<String>)> = Vec::new();
         let mut found: HashSet<String> = HashSet::new();
         for d in self.quarantine_dirs(&conn, &mounts)? {
-            if !req.all && !wanted.contains(&d.name) {
+            if !req.all && !wanted.is_empty() && !wanted.contains(&d.name) {
                 continue;
             }
             found.insert(d.name.clone());
+            let mut files = d.files;
+            if let Some(index) = &index {
+                files.retain(|file| {
+                    let key = index.key(&d.name, d.volume_id, &file.rel);
+                    unmatched.remove(key.as_str());
+                    selected.contains(key.as_str())
+                });
+                if files.is_empty() {
+                    continue;
+                }
+            }
             let busy: bool = match d.name.parse::<i64>() {
                 Ok(id) => conn
                     .query_row(
@@ -472,14 +564,14 @@ impl Library {
                 });
                 continue;
             }
-            for p in d.odd {
+            for p in d.odd.into_iter().filter(|_| keys.is_none()) {
                 problems.push(Problem {
                     file_id: None,
                     path: p.display().to_string(),
                     reason: "不是普通文件（例如链接），不会删除".into(),
                 });
             }
-            for f in d.files {
+            for f in files {
                 let (file_id, check) = self.purge_check(&conn, &mounts, d.volume_id, &f.rel)?;
                 match check {
                     Check::Verified => chosen.push((d.volume_id, f, file_id, None)),
@@ -493,6 +585,13 @@ impl Library {
                     }),
                 }
             }
+        }
+        for key in unmatched {
+            problems.push(Problem {
+                file_id: None,
+                path: key.into(),
+                reason: "所选素材已不在本次清理范围内或所在硬盘未连接".into(),
+            });
         }
         for name in wanted.difference(&found) {
             // Nothing on a connected drive for this batch.
@@ -595,11 +694,11 @@ impl Library {
             }
             tx.commit()?;
         }
-        self.finish_purge(conn, mounts)
+        self.finish_purge(conn, mounts, op)
     }
 
     /// Index and folder housekeeping after deletions (also used for an interrupted purge).
-    fn finish_purge(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>) -> Result<()> {
+    fn finish_purge(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>, op: i64) -> Result<()> {
         conn.execute(
             "UPDATE operation SET status = 'purged' WHERE status IN ('done', 'partial')
                AND id IN (SELECT operation_id FROM operation_item WHERE status = 'purged')
@@ -610,24 +709,45 @@ impl Library {
             "DELETE FROM asset WHERE id NOT IN (SELECT asset_id FROM file WHERE asset_id IS NOT NULL)",
             [],
         )?;
-        // Batch folders that hold nothing but their manifest and empty folders go away.
-        for d in self.quarantine_dirs(conn, mounts)? {
-            if !d.files.is_empty() || !d.odd.is_empty() {
+        // Only clean directories actually emptied by this purge. A batch number
+        // can span multiple roots, and unrelated folders may have a manifest too.
+        let mut touched = HashSet::new();
+        let mut st = conn.prepare(
+            "SELECT volume_id, src_rel FROM operation_item WHERE operation_id = ?1 AND action = 'delete' AND status = 'done'",
+        )?;
+        let mut rows = st.query([op])?;
+        while let Some(row) = rows.next()? {
+            let Some(mount) = mounts.get(&row.get::<_, i64>(0)?) else {
                 continue;
-            }
-            let running: bool = match d.name.parse::<i64>() {
-                Ok(id) => conn
-                    .query_row("SELECT status = 'running' FROM operation WHERE id = ?1", [id], |r| {
-                        r.get(0)
-                    })
-                    .optional()?
-                    .unwrap_or(false),
-                Err(_) => false,
             };
-            if running {
+            let path = paths::join(mount, &row.get::<_, String>(1)?);
+            if let Some(dir) = path.ancestors().find(|p| {
+                p.parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == QUARANTINE_DIR)
+            }) {
+                touched.insert(dir.to_path_buf());
+            }
+        }
+        if touched.is_empty() {
+            return Ok(());
+        }
+        for d in self.quarantine_dirs(conn, mounts)? {
+            if !touched.contains(&d.dir) || !d.files.is_empty() || !d.odd.is_empty() {
                 continue;
             }
-            let _ = std::fs::remove_file(d.dir.join("manifest.json"));
+            if let Ok(id) = d.name.parse::<i64>() {
+                let owned: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM operation WHERE id = ?1 AND kind IN ('quarantine', 'move', 'undo')
+                      AND status NOT IN ('planned', 'running'))",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                let manifest = d.dir.join("manifest.json");
+                if owned && owned_manifest(&manifest, id) {
+                    let _ = std::fs::remove_file(manifest);
+                }
+            }
             remove_empty_dirs(&d.dir);
             if let Some(qroot) = d.dir.parent() {
                 // Fails, as it should, while other batches remain.
@@ -682,7 +802,7 @@ impl Library {
             "UPDATE operation SET status = 'partial', finished_at = ?2 WHERE id = ?1",
             params![op, now()],
         )?;
-        self.finish_purge(&mut conn, &mounts)
+        self.finish_purge(&mut conn, &mounts, op)
     }
 }
 

@@ -4,6 +4,7 @@
   import { org, type OpView } from './api';
   import type { Selection } from './selection.svelte';
   import { ui, toast } from './ui.svelte';
+  import { live } from './live.svelte';
   import { typing } from './chrome.svelte';
   import { viewer } from './viewer-state.svelte';
   import MoveDialog from './MoveDialog.svelte';
@@ -39,17 +40,23 @@
 
   let plan = $state<OpView | null>(null);
 
+  function changed(kind: 'meta' | 'files') {
+    live.tick++;
+    onchanged?.(kind);
+  }
+
   $effect(() => {
     ui.chromeHidden = selection.active && ui.compact;
     return () => (ui.chromeHidden = false);
   });
 
   export async function favorite(on: boolean) {
+    if (selection.loadingRange) return;
     const ids = selection.list();
     try {
       await org.update(ids, { favorite: on });
       toast(on ? `已收藏 ${ids.length} 项` : `已取消收藏 ${ids.length} 项`);
-      onchanged?.('meta');
+      changed('meta');
     } catch (e) {
       toast(String(e), 'error');
     }
@@ -73,12 +80,16 @@
 {#if selection.active}
   <div class="selbar" class:compact={ui.compact}>
     <button class="icon" onclick={() => selection.clear()} aria-label="取消选择 (Esc)" title="取消选择 (Esc)"><X size={20} /></button>
-    <span class="n">已选 <b class="tnum">{selection.size.toLocaleString()}</b> 项</span>
-    {#if all.length && !selection.allOf(all)}
+    {#if selection.loadingRange}
+      <span class="n" role="status">正在加载连续选择的素材…</span>
+    {:else}
+      <span class="n">已选 <b class="tnum">{selection.size.toLocaleString()}</b> 项</span>
+    {/if}
+    {#if !selection.loadingRange && all.length && !selection.allOf(all)}
       <button class="ghost sm" onclick={() => selection.set(all, true)}><ListChecks size={16} />全选{#if !ui.compact}已加载的 {all.length.toLocaleString()} 项{/if}</button>
     {/if}
     <span class="grow"></span>
-    {#if !ui.compact}
+    {#if !ui.compact && !selection.loadingRange}
       <button class="ghost" onclick={() => favorite(true)} title="收藏"><Heart size={17} />收藏</button>
       <button class="ghost" onclick={() => (sheet = 'tags')}><Tag size={17} />标签</button>
       <button class="ghost" onclick={() => (sheet = 'album')}><BookImage size={17} />加入相册</button>
@@ -87,7 +98,7 @@
       <button class="icon" onclick={() => (sheet = 'more')} title="更多"><Ellipsis size={18} /></button>
     {/if}
   </div>
-  {#if ui.compact}
+  {#if ui.compact && !selection.loadingRange}
     <div class="actions glass">
       <button onclick={() => favorite(true)}><Heart size={22} /><span>收藏</span></button>
       <button onclick={() => (sheet = 'tags')}><Tag size={22} /><span>标签</span></button>
@@ -100,9 +111,9 @@
 {/if}
 
 {#if sheet === 'tags'}
-  <TagSheet ids={selection.list()} onclose={(changed) => ((sheet = null), changed && onchanged?.('meta'))} />
+  <TagSheet ids={selection.list()} onclose={(saved) => ((sheet = null), saved && changed('meta'))} />
 {:else if sheet === 'album'}
-  <AlbumSheet ids={selection.list()} onclose={(changed) => ((sheet = null), changed && onchanged?.('meta'))} />
+  <AlbumSheet ids={selection.list()} onclose={(saved) => ((sheet = null), saved && changed('meta'))} />
 {:else if sheet === 'move'}
   <MoveDialog ids={selection.list()} onclose={() => (sheet = null)} onplan={(p) => ((sheet = null), (plan = p))} />
 {:else if sheet === 'ai'}
@@ -118,11 +129,11 @@
 {#if plan}
   <OpDialog
     {plan}
-    onclose={(changed) => {
+    onclose={(saved) => {
       plan = null;
-      if (changed) {
+      if (saved) {
         selection.clear();
-        onchanged?.('files');
+        changed('files');
       }
     }}
   />

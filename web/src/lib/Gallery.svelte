@@ -3,11 +3,11 @@
   // long-press + drag on touch), pinch / Ctrl+wheel zoom and a date scrubber. Only blocks near the
   // viewport are in the DOM, so it stays smooth with hundreds of thousands of items.
   import type { Snippet } from 'svelte';
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { thumbUrl, fmtDuration } from './api';
   import { layout as computeLayout, visibleBlocks, blockAt, tileAt, sectionAt, type Section, type Layout, type PlacedTile } from './gallery-layout';
   import type { Selection } from './selection.svelte';
-  import { ui, rowHeight } from './ui.svelte';
+  import { ui, rowHeight, toast } from './ui.svelte';
   import Scrubber from './Scrubber.svelte';
   import Check from '@lucide/svelte/icons/check';
   import Play from '@lucide/svelte/icons/play';
@@ -35,7 +35,7 @@
     groupByDay?: boolean;
     sectionHeader?: boolean;
     selection?: Selection;
-    onneed?: (si: number) => void;
+    onneed?: (si: number) => Promise<void>;
     onopen: (id: number, order: number[]) => void;
     oncontext?: (id: number, x: number, y: number) => void;
     header?: Snippet;
@@ -69,7 +69,8 @@
 
   // ---- scroll position and anchoring ----
   let prev: Layout | null = null;
-  let anchor: { si: number; ratio: number } | null = null;
+  let prevSections: Section[] = [];
+  let anchor: { key: string; ratio: number } | null = null;
   $effect.pre(() => {
     lay;
     untrack(() => {
@@ -77,18 +78,20 @@
       const y = scroller.scrollTop + 1;
       const si = sectionAt(prev, y);
       const h = prev.secH[si] || 1;
-      anchor = { si, ratio: (y - prev.secTop[si]) / h };
+      if (prevSections[si]) anchor = { key: prevSections[si].key, ratio: (y - prev.secTop[si]) / h };
     });
   });
   $effect(() => {
     const l = lay;
     untrack(() => {
-      if (anchor && scroller && prev && sections[anchor.si] && l.secTop.length > anchor.si) {
-        const y = l.secTop[anchor.si] + anchor.ratio * l.secH[anchor.si] - 1;
+      const si = anchor ? sections.findIndex((s) => s.key === anchor?.key) : -1;
+      if (anchor && scroller && si >= 0) {
+        const y = l.secTop[si] + anchor.ratio * l.secH[si] - 1;
         if (Math.abs(y - scroller.scrollTop) > 1) scroller.scrollTop = y;
       }
       anchor = null;
       prev = l;
+      prevSections = sections;
     });
   });
 
@@ -150,7 +153,9 @@
 
   // Ask the page to load sections whose placeholders are near the viewport.
   $effect(() => {
-    for (const b of shown) if (b.kind === 'placeholder') untrack(() => onneed?.(b.si));
+    for (const b of shown) {
+      if (b.kind === 'placeholder') untrack(() => onneed?.(b.si).catch(() => {}));
+    }
   });
 
   // ---- formatting ----
@@ -167,23 +172,32 @@
   }
 
   // ---- selection and opening ----
+  onDestroy(() => selection?.cancelRange());
   let suppressClick = false;
+  function selectTile(id: number, shift: boolean) {
+    if (!selection) return;
+    if (shift && selection.active) {
+      selection.range(id, () => sections, onneed).catch((e) => toast(String(e), 'error'));
+    } else selection.toggle(id);
+  }
   function tileClick(e: MouseEvent, t: PlacedTile) {
     if (suppressClick) {
       suppressClick = false;
       return;
     }
-    if (selection) {
-      if (e.shiftKey && selection.active) return selection.range(t.a.id, lay.order);
-      if (e.ctrlKey || e.metaKey || selection.active) return selection.toggle(t.a.id);
-    }
+    if (selection && (e.ctrlKey || e.metaKey || selection.active)) return selectTile(t.a.id, e.shiftKey);
     onopen(t.a.id, lay.order);
   }
   function checkClick(e: MouseEvent, t: PlacedTile) {
     e.stopPropagation();
-    if (!selection) return;
-    if (e.shiftKey && selection.active) selection.range(t.a.id, lay.order);
-    else selection.toggle(t.a.id);
+    selectTile(t.a.id, e.shiftKey);
+  }
+  function tileKey(e: KeyboardEvent, id: number) {
+    if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    if (selection && (e.key === ' ' || e.shiftKey || e.ctrlKey || e.metaKey)) selectTile(id, e.shiftKey);
+    else if (e.key === 'Enter') onopen(id, lay.order);
   }
   function groupToggle(ids: number[]) {
     if (!selection) return;
@@ -191,7 +205,7 @@
   }
 
   function contextMenu(e: MouseEvent, t: PlacedTile) {
-    if (ui.touch) return e.preventDefault(); // long-press is handled as selection
+    if (ui.touch || selection?.loadingRange) return e.preventDefault();
     if (!oncontext) return;
     e.preventDefault();
     oncontext(t.a.id, e.clientX, e.clientY);
@@ -454,7 +468,7 @@
             style:width="{t.w}px"
             style:height="{t.h}px"
             onclick={(e) => tileClick(e, t)}
-            onkeydown={(e) => e.key === 'Enter' && onopen(a.id, lay.order)}
+            onkeydown={(e) => tileKey(e, a.id)}
             oncontextmenu={(e) => contextMenu(e, t)}
           >
             <div class="frame">

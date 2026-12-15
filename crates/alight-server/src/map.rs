@@ -5,13 +5,14 @@
 //! Offline packs are raster MBTiles files, opened read-only wherever the user keeps them.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use alight_core::Library;
 use anyhow::{bail, Context, Result};
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -131,7 +132,13 @@ pub struct MapSettings {
     pub custom_coord: String,
     /// MBTiles files kept outside the library folder.
     pub offline: Vec<String>,
+    /// Persisted across restarts, including for libraries created before tile versioning.
+    cache_epoch: u64,
+    custom_key_epoch: u64,
 }
+
+// Serialize read/modify/write operations so a simultaneous settings change cannot undo a clear.
+static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
 
 pub fn load(lib: &Library) -> Result<MapSettings> {
     let c = lib.conn()?;
@@ -157,8 +164,6 @@ fn save(lib: &Library, s: &MapSettings) -> Result<()> {
 
 /// What a tile request needs, worked out from the settings.
 struct Source {
-    /// Folder name in the tile cache.
-    cache_key: String,
     url: String,
     subdomains: Vec<String>,
     attribution: String,
@@ -168,15 +173,33 @@ struct Source {
     dark: bool,
 }
 
-fn fnv(s: &str) -> u64 {
-    s.bytes()
-        .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+/// Both clients and the on-disk cache use the same grid identity. Key changes advance a
+/// counter so neither the credential nor a fingerprint of it is included in a tile URL.
+fn tile_version(s: &MapSettings, pack: Option<&Pack>) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&s.cache_epoch.to_le_bytes());
+    hash.update(s.source.as_bytes());
+    if let Some(p) = pack {
+        hash.update(p.path.as_bytes());
+        hash.update(p.coord.as_bytes());
+        hash.update(p.scheme.as_bytes());
+        hash.update(&p.bytes.to_le_bytes());
+        hash.update(&p.modified.to_le_bytes());
+        hash.update(&p.created.to_le_bytes());
+    } else if s.source == "custom" {
+        hash.update(&s.custom_key_epoch.to_le_bytes());
+        hash.update(if s.custom_coord == "gcj02" { b"gcj02" } else { b"wgs84" });
+        hash.update(s.url_template.trim().as_bytes());
+    } else if let Some(preset) = PRESETS.iter().find(|p| p.id == s.source) {
+        hash.update(preset.coord.as_bytes());
+        hash.update(preset.url.as_bytes());
+    }
+    format!("t1-{}", &hash.finalize().to_hex()[..32])
 }
 
 fn resolve(s: &MapSettings) -> Result<Source> {
     if let Some(p) = PRESETS.iter().find(|p| p.id == s.source) {
         return Ok(Source {
-            cache_key: p.id.to_string(),
             url: p.url.to_string(),
             subdomains: p.subdomains.iter().map(|x| x.to_string()).collect(),
             attribution: p.attribution.to_string(),
@@ -197,7 +220,6 @@ fn resolve(s: &MapSettings) -> Result<Source> {
         bail!("自定义地图源的地址里要有 {{z}}、{{x}}、{{y}}");
     }
     Ok(Source {
-        cache_key: format!("custom-{:016x}", fnv(url)),
         url: url.to_string(),
         subdomains: ["a", "b", "c"].iter().map(|x| x.to_string()).collect(),
         attribution: String::new(),
@@ -327,22 +349,68 @@ fn tiles_dir(lib: &Library) -> PathBuf {
     lib.cache_dir.join("tiles")
 }
 
-/// One tile as (bytes, content type), from the cache, the network or an offline pack.
-fn get_tile(lib: &Library, z: u8, x: u32, y: u32) -> Result<(Vec<u8>, &'static str)> {
+#[derive(Deserialize, Default)]
+struct TileQuery {
+    s: Option<String>,
+    v: Option<String>,
+}
+
+fn stale_tile() -> Response {
+    (
+        StatusCode::CONFLICT,
+        [(header::CACHE_CONTROL, "no-store")],
+        "地图源已更新，请重新加载地图",
+    )
+        .into_response()
+}
+
+fn image_response((bytes, mime): (Vec<u8>, &'static str), cacheable: bool) -> Response {
+    let policy = if cacheable {
+        "private, max-age=604800"
+    } else {
+        "no-store"
+    };
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, policy)], bytes).into_response()
+}
+
+fn get_tile(lib: &Library, query: &TileQuery, z: u8, x: u32, y: u32) -> Result<Response> {
     if z > 22 || x >= (1u32 << z) || y >= (1u32 << z) {
         bail!("瓦片坐标超出范围");
     }
     let s = load(lib)?;
-    if let Some(name) = s.source.strip_prefix("offline:") {
-        let pack = offline_packs(lib, &s)
-            .into_iter()
-            .find(|p| p.name == name)
-            .context("找不到这个离线地图包")?;
-        return mbtiles_tile(Path::new(&pack.path), z, x, y)?.context("离线包里没有这一块");
+    if query.s.as_ref().is_some_and(|id| id != &s.source) {
+        return Ok(stale_tile());
+    }
+    let offline = s.source.strip_prefix("offline:");
+    let pack = offline.and_then(|name| find_pack(lib, &s, name));
+    let version = tile_version(&s, pack.as_ref());
+    // Older clients had either no version or an in-memory retry counter. Serve them
+    // without letting browsers retain the result under an ambiguous address.
+    let legacy = query
+        .v
+        .as_ref()
+        .is_none_or(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+    if !legacy && (query.s.is_none() || query.v.as_ref() != Some(&version)) {
+        return Ok(stale_tile());
+    }
+    if offline.is_some() {
+        let pack = pack.context("找不到这个离线地图包")?;
+        let data = mbtiles_tile(&pack, z, x, y)?;
+        if !pack.current() {
+            return Ok(stale_tile());
+        }
+        return Ok(image_response(data.context("离线包里没有这一块")?, !legacy));
     }
     let src = resolve(&s)?;
+    // Existing preset directories have always contained only direct downloads. Old
+    // custom directories lack the coordinate system, so they cannot be safely reused.
+    let folder = if s.cache_epoch == 0 && s.source != "custom" {
+        &s.source
+    } else {
+        &version
+    };
     let file = tiles_dir(lib)
-        .join(&src.cache_key)
+        .join(folder)
         .join(z.to_string())
         .join(x.to_string())
         .join(format!("{y}.tile"));
@@ -359,7 +427,7 @@ fn get_tile(lib: &Library, z: u8, x: u32, y: u32) -> Result<(Vec<u8>, &'static s
     };
     if fresh {
         if let Some(hit) = read_cache() {
-            return Ok(hit);
+            return Ok(image_response(hit, !legacy));
         }
     }
     let err = match breaker_open() {
@@ -370,12 +438,12 @@ fn get_tile(lib: &Library, z: u8, x: u32, y: u32) -> Result<(Vec<u8>, &'static s
                 if let Some(dir) = file.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
-                let tmp = file.with_extension(format!("{:x}.tmp", fnv(&format!("{:?}", std::thread::current().id()))));
+                let tmp = file.with_extension(format!("{}-{:?}.tmp", std::process::id(), std::thread::current().id()));
                 if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &file).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
                 let t = image_type(&bytes).unwrap_or("image/png");
-                return Ok((bytes, t));
+                return Ok(image_response((bytes, t), !legacy));
             }
             Err(e) => {
                 breaker_note(Some(&e));
@@ -383,36 +451,52 @@ fn get_tile(lib: &Library, z: u8, x: u32, y: u32) -> Result<(Vec<u8>, &'static s
             }
         },
     };
-    // Offline: an old copy, or any offline pack that covers the spot (same coordinate system only).
+    // A shared coordinate system alone says nothing about the style or alignment of a pack.
     if cached.is_some() {
         if let Some(hit) = read_cache() {
-            return Ok(hit);
+            return Ok(image_response(hit, false));
         }
     }
-    if src.coord == "wgs84" {
-        for p in offline_packs(lib, &s).into_iter().filter(|p| p.usable) {
-            if let Ok(Some(hit)) = mbtiles_tile(Path::new(&p.path), z, x, y) {
-                return Ok(hit);
-            }
-        }
+    if let Some(hit) = fallback_tile(lib, &s, &src, z, x, y) {
+        return Ok(image_response(hit, false));
     }
     Err(err)
 }
 
-async fn tile(State(lib): State<AppState>, UrlPath((z, x, y)): UrlPath<(u8, u32, String)>) -> Response {
+fn fallback_tile(
+    lib: &Library,
+    s: &MapSettings,
+    src: &Source,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Option<(Vec<u8>, &'static str)> {
+    if s.source == "custom" {
+        return None;
+    }
+    for pack in offline_packs(lib, s) {
+        if pack.usable && pack.source.as_deref() == Some(&s.source) && pack.coord == src.coord {
+            if let Ok(Some(data)) = mbtiles_tile(&pack, z, x, y) {
+                if pack.current() {
+                    return Some(data);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn tile(
+    State(lib): State<AppState>,
+    UrlPath((z, x, y)): UrlPath<(u8, u32, String)>,
+    Query(query): Query<TileQuery>,
+) -> Response {
     // Accept "123" and "123.png".
     let Some(y) = y.split('.').next().and_then(|v| v.parse::<u32>().ok()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match tokio::task::spawn_blocking(move || get_tile(&lib, z, x, y)).await {
-        Ok(Ok((bytes, ctype))) => (
-            [
-                (header::CONTENT_TYPE, ctype),
-                (header::CACHE_CONTROL, "private, max-age=604800"),
-            ],
-            bytes,
-        )
-            .into_response(),
+    match tokio::task::spawn_blocking(move || get_tile(&lib, &query, z, x, y)).await {
+        Ok(Ok(response)) => response,
         Ok(Err(e)) => (
             StatusCode::BAD_GATEWAY,
             [(header::CACHE_CONTROL, "no-store")],
@@ -429,6 +513,14 @@ async fn tile(State(lib): State<AppState>, UrlPath((z, x, y)): UrlPath<(u8, u32,
 struct Pack {
     name: String,
     path: String,
+    coord: &'static str,
+    scheme: &'static str,
+    /// An explicit preset ID is required for this pack to stand in for an online source.
+    source: Option<String>,
+    #[serde(skip)]
+    modified: u128,
+    #[serde(skip)]
+    created: u128,
     /// png | jpg | webp | pbf …
     format: String,
     min_zoom: Option<i64>,
@@ -440,6 +532,22 @@ struct Pack {
     problem: Option<String>,
     /// Registered by path (as opposed to sitting in the library's maps folder).
     external: bool,
+}
+
+fn pack_stamp(path: &Path) -> Option<(u64, u128, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let nanos = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    Some((
+        meta.len(),
+        nanos(meta.modified().ok()?),
+        meta.created().map(nanos).unwrap_or(0),
+    ))
+}
+
+impl Pack {
+    fn current(&self) -> bool {
+        pack_stamp(Path::new(&self.path)) == Some((self.bytes, self.modified, self.created))
+    }
 }
 
 fn open_mbtiles(path: &Path) -> Result<rusqlite::Connection> {
@@ -457,18 +565,29 @@ fn open_mbtiles(path: &Path) -> Result<rusqlite::Connection> {
     )?)
 }
 
-fn mbtiles_tile(path: &Path, z: u8, x: u32, y: u32) -> Result<Option<(Vec<u8>, &'static str)>> {
-    let c = open_mbtiles(path)?;
-    let tms_y = (1u32 << z) - 1 - y;
+fn mbtiles_tile(pack: &Pack, z: u8, x: u32, y: u32) -> Result<Option<(Vec<u8>, &'static str)>> {
+    if !pack.usable {
+        bail!("{}", pack.problem.as_deref().unwrap_or("无法使用这个离线包"));
+    }
+    let c = open_mbtiles(Path::new(&pack.path))?;
+    let row = if pack.scheme == "xyz" { y } else { (1u32 << z) - 1 - y };
     let data: Option<Vec<u8>> = rusqlite::OptionalExtension::optional(c.query_row(
         "SELECT tile_data FROM tiles WHERE zoom_level = ?1 AND tile_column = ?2 AND tile_row = ?3",
-        rusqlite::params![z, x, tms_y],
+        rusqlite::params![z, x, row],
         |r| r.get(0),
     ))?;
     Ok(data.and_then(|b| image_type(&b).map(|t| (b, t))))
 }
 
 fn describe_pack(path: &Path, external: bool) -> Pack {
+    static PACKS: LazyLock<Mutex<HashMap<PathBuf, Pack>>> = LazyLock::new(Default::default);
+    let stamp = pack_stamp(path);
+    if let Some(p) = PACKS.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        if stamp == Some((p.bytes, p.modified, p.created)) && p.external == external {
+            return p.clone();
+        }
+    }
+    let (bytes, modified, created) = stamp.unwrap_or_default();
     let name = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -476,11 +595,16 @@ fn describe_pack(path: &Path, external: bool) -> Pack {
     let mut p = Pack {
         name,
         path: path.display().to_string(),
+        coord: "wgs84",
+        scheme: "tms",
+        source: None,
+        modified,
+        created,
         format: String::new(),
         min_zoom: None,
         max_zoom: None,
         bounds: None,
-        bytes: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        bytes,
         usable: false,
         problem: None,
         external,
@@ -489,12 +613,29 @@ fn describe_pack(path: &Path, external: bool) -> Pack {
         let c = open_mbtiles(path)?;
         let mut st = c.prepare("SELECT name, value FROM metadata")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let meta: HashMap<String, String> = rows.filter_map(|r| r.ok()).collect();
+        let meta = rows
+            .flatten()
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            .collect();
         c.query_row("SELECT 1 FROM tiles LIMIT 1", [], |_| Ok(()))?;
         Ok(meta)
     };
     match read() {
         Ok(meta) => {
+            let coord = ["coord", "coordinate_system", "coord_sys", "crs"]
+                .iter()
+                .find_map(|key| meta.get(*key));
+            if coord.is_some_and(|v| v.replace(['-', '_'], "").eq_ignore_ascii_case("gcj02")) {
+                p.coord = "gcj02";
+            }
+            if meta.get("scheme").is_some_and(|v| v.eq_ignore_ascii_case("xyz")) {
+                p.scheme = "xyz";
+            }
+            p.source = meta
+                .get("alight_source")
+                .or_else(|| meta.get("source"))
+                .and_then(|id| PRESETS.iter().find(|s| s.id.eq_ignore_ascii_case(id)))
+                .map(|s| s.id.to_owned());
             p.format = meta.get("format").cloned().unwrap_or_default().to_lowercase();
             p.min_zoom = meta.get("minzoom").and_then(|v| v.parse().ok());
             p.max_zoom = meta.get("maxzoom").and_then(|v| v.parse().ok());
@@ -503,6 +644,12 @@ fn describe_pack(path: &Path, external: bool) -> Pack {
                 p.problem = Some("这是矢量地图包，目前只支持栅格（png / jpg / webp）".into());
             } else {
                 p.usable = true;
+            }
+            if stamp.is_some() {
+                PACKS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(path.to_owned(), p.clone());
             }
         }
         Err(e) => p.problem = Some(format!("无法读取：{e}")),
@@ -514,24 +661,73 @@ fn offline_dir(lib: &Library) -> PathBuf {
     lib.dir.join("maps")
 }
 
-fn offline_packs(lib: &Library, s: &MapSettings) -> Vec<Pack> {
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(offline_dir(lib)) {
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mbtiles")))
-            .collect();
-        files.sort();
-        out.extend(files.iter().map(|f| describe_pack(f, false)));
-    }
-    for f in &s.offline {
-        let p = describe_pack(Path::new(f), true);
-        if !out.iter().any(|o| o.name == p.name) {
-            out.push(p);
+struct LocalPacks {
+    modified: Option<SystemTime>,
+    scanned: Instant,
+    files: Vec<PathBuf>,
+    by_name: HashMap<OsString, usize>,
+}
+
+/// Cache names only. A pack may be overwritten without changing its parent directory's mtime,
+/// so describe_pack still checks the selected file on every request.
+fn local_packs(lib: &Library) -> Option<Arc<LocalPacks>> {
+    static DIRECTORIES: LazyLock<Mutex<HashMap<PathBuf, Arc<LocalPacks>>>> = LazyLock::new(Default::default);
+    let dir = offline_dir(lib);
+    let modified = std::fs::metadata(&dir).ok()?.modified().ok();
+    let mut cache = DIRECTORIES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = cache.get(&dir) {
+        // Bound staleness on filesystems with coarse or unavailable directory timestamps.
+        if index.modified == modified && index.scanned.elapsed() < Duration::from_secs(5) {
+            return Some(index.clone());
         }
     }
-    out
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mbtiles")))
+        .collect();
+    files.sort();
+    let mut by_name = HashMap::new();
+    for (i, path) in files.iter().enumerate() {
+        by_name
+            .entry(path.file_stem().unwrap_or_default().to_owned())
+            .or_insert(i);
+    }
+    let index = Arc::new(LocalPacks {
+        modified,
+        scanned: Instant::now(),
+        files,
+        by_name,
+    });
+    cache.insert(dir, index.clone());
+    Some(index)
+}
+
+fn find_pack(lib: &Library, s: &MapSettings, name: &str) -> Option<Pack> {
+    if let Some(index) = local_packs(lib) {
+        if let Some(&i) = index.by_name.get(OsStr::new(name)) {
+            return Some(describe_pack(&index.files[i], false));
+        }
+    }
+    s.offline
+        .iter()
+        .map(Path::new)
+        .find(|path| path.file_stem().is_some_and(|stem| stem == name))
+        .map(|path| describe_pack(path, true))
+}
+
+fn offline_packs(lib: &Library, s: &MapSettings) -> Vec<Pack> {
+    let local = local_packs(lib);
+    let mut names = std::collections::HashSet::new();
+    local
+        .iter()
+        .flat_map(|index| &index.files)
+        .map(|path| (path.as_path(), false))
+        .chain(s.offline.iter().map(|path| (Path::new(path), true)))
+        .filter(|(path, _)| names.insert(path.file_stem().unwrap_or_default()))
+        .map(|(path, external)| describe_pack(path, external))
+        .collect()
 }
 
 // ---------- settings API ----------
@@ -563,15 +759,25 @@ pub(crate) fn file_sizes(dir: &Path) -> Vec<u64> {
     out
 }
 
-fn config_json(lib: &Library) -> Result<Value> {
+fn config_json(lib: &Library, lite: bool) -> Result<Value> {
     let s = load(lib)?;
     let packs = offline_packs(lib, &s);
     let (mut attribution, mut max_zoom, mut coord) = (String::new(), 18u8, "wgs84".to_string());
     let (mut kind, mut dark, mut problem) = ("map", false, None);
-    if let Some(name) = s.source.strip_prefix("offline:") {
-        match packs.iter().find(|p| p.name == name) {
+    let active_pack = s
+        .source
+        .strip_prefix("offline:")
+        .and_then(|name| packs.iter().find(|p| p.name == name));
+    if s.source.starts_with("offline:") {
+        match active_pack {
             Some(p) => {
                 max_zoom = p.max_zoom.unwrap_or(18).clamp(0, 22) as u8;
+                coord = p.coord.to_owned();
+                if let Some(preset) = PRESETS.iter().find(|preset| Some(preset.id) == p.source.as_deref()) {
+                    kind = preset.kind;
+                    dark = preset.dark;
+                    attribution = preset.attribution.to_owned();
+                }
                 problem = p.problem.clone();
             }
             None => problem = Some("找不到这个离线地图包".to_string()),
@@ -585,7 +791,7 @@ fn config_json(lib: &Library) -> Result<Value> {
             Err(e) => problem = Some(format!("{e:#}")),
         }
     }
-    let (tiles, bytes) = dir_usage(&tiles_dir(lib));
+    let (tiles, bytes) = if lite { (0, 0) } else { dir_usage(&tiles_dir(lib)) };
     // Shown so the user can see what "follow the system" means right now (without any password).
     let (system_proxy, system_proxy_note) = proxy::system_info();
     Ok(json!({
@@ -601,6 +807,7 @@ fn config_json(lib: &Library) -> Result<Value> {
         "dark": dark,
         "problem": problem,
         "tile_url": "/api/map/tiles/{z}/{x}/{y}",
+        "tile_version": tile_version(&s, active_pack),
         "system_proxy": system_proxy,
         "system_proxy_note": system_proxy_note,
         "presets": PRESETS.iter().map(|p| json!({
@@ -613,8 +820,14 @@ fn config_json(lib: &Library) -> Result<Value> {
     }))
 }
 
-async fn get_config(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
-    Ok(Json(blocking(move || config_json(&lib)).await?))
+#[derive(Deserialize)]
+struct ConfigQuery {
+    lite: Option<String>,
+}
+
+async fn get_config(State(lib): State<AppState>, Query(q): Query<ConfigQuery>) -> ApiResult<Json<Value>> {
+    let lite = matches!(q.lite.as_deref(), Some("1" | "true"));
+    Ok(Json(blocking(move || config_json(&lib, lite)).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -634,6 +847,9 @@ fn apply(mut s: MapSettings, p: &ConfigPatch) -> MapSettings {
         s.url_template = v.trim().to_string();
     }
     if let Some(v) = &p.key {
+        if s.key != v.trim() {
+            s.custom_key_epoch = s.custom_key_epoch.wrapping_add(1);
+        }
         s.key = v.trim().to_string();
     }
     if let Some(v) = &p.proxy {
@@ -648,8 +864,7 @@ fn apply(mut s: MapSettings, p: &ConfigPatch) -> MapSettings {
 fn validate(lib: &Library, s: &MapSettings) -> Result<()> {
     match s.source.strip_prefix("offline:") {
         Some(name) => {
-            let packs = offline_packs(lib, s);
-            let p = packs.iter().find(|p| p.name == name).context("找不到这个离线地图包")?;
+            let p = find_pack(lib, s, name).context("找不到这个离线地图包")?;
             if !p.usable {
                 bail!("{}", p.problem.clone().unwrap_or_else(|| "这个离线包不能用".into()));
             }
@@ -667,10 +882,12 @@ fn validate(lib: &Library, s: &MapSettings) -> Result<()> {
 
 async fn put_config(State(lib): State<AppState>, Json(p): Json<ConfigPatch>) -> ApiResult<Json<Value>> {
     let v = blocking(move || {
+        let guard = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let s = apply(load(&lib)?, &p);
         validate(&lib, &s)?;
         save(&lib, &s)?;
-        config_json(&lib)
+        drop(guard);
+        config_json(&lib, false)
     })
     .await?;
     Ok(Json(v))
@@ -689,8 +906,7 @@ async fn test(State(lib): State<AppState>, body: axum::body::Bytes) -> ApiResult
         // A tile every source has: zoom 4 over East Asia.
         let r = (|| -> Result<usize> {
             if let Some(name) = s.source.strip_prefix("offline:") {
-                let packs = offline_packs(&lib, &s);
-                let p = packs.iter().find(|p| p.name == name).context("找不到这个离线地图包")?;
+                let p = find_pack(&lib, &s, name).context("找不到这个离线地图包")?;
                 if !p.usable {
                     bail!("{}", p.problem.clone().unwrap_or_default());
                 }
@@ -712,17 +928,22 @@ async fn test(State(lib): State<AppState>, body: axum::body::Bytes) -> ApiResult
     Ok(Json(v))
 }
 
+pub(crate) fn clear_tile_cache(lib: &Library) -> Result<(u64, u64)> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tiles_dir(lib);
+    let usage = dir_usage(&dir);
+    let mut s = load(lib)?;
+    s.cache_epoch = s.cache_epoch.wrapping_add(1);
+    save(lib, &s)?;
+    if dir.is_dir() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(usage)
+}
+
 async fn clear_cache(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
-    let v = blocking(move || {
-        let dir = tiles_dir(&lib);
-        let (tiles, bytes) = dir_usage(&dir);
-        if dir.is_dir() {
-            std::fs::remove_dir_all(&dir)?;
-        }
-        Ok(json!({ "removed_tiles": tiles, "removed_bytes": bytes }))
-    })
-    .await?;
-    Ok(Json(v))
+    let (tiles, bytes) = blocking(move || clear_tile_cache(&lib)).await?;
+    Ok(Json(json!({ "removed_tiles": tiles, "removed_bytes": bytes })))
 }
 
 async fn list_offline(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
@@ -750,6 +971,7 @@ async fn add_offline(State(lib): State<AppState>, Json(b): Json<AddOffline>) -> 
         if !pack.usable {
             bail!("{}", pack.problem.unwrap_or_else(|| "这个文件不能用作离线地图".into()));
         }
+        let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = load(&lib)?;
         let p = path.display().to_string();
         if !s.offline.contains(&p) {
@@ -764,6 +986,7 @@ async fn add_offline(State(lib): State<AppState>, Json(b): Json<AddOffline>) -> 
 
 async fn remove_offline(State(lib): State<AppState>, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
     let v = blocking(move || {
+        let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = load(&lib)?;
         let before = s.offline.len();
         s.offline.retain(|p| {
@@ -816,6 +1039,165 @@ pub fn wgs_to_gcj(lat: f64, lon: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn sample_pack(lib: &Library, name: &str, metadata: &[(&str, &str)]) -> PathBuf {
+        let dir = offline_dir(lib);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.mbtiles"));
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE metadata (name TEXT, value TEXT);
+             CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+             INSERT INTO tiles VALUES (2, 1, 0, X'89504E4700'), (2, 1, 3, X'89504E4703');",
+        )
+        .unwrap();
+        for &(k, v) in metadata {
+            c.execute("INSERT INTO metadata VALUES (?1, ?2)", [k, v]).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn local_pack_index_reuses_names_and_refreshes_on_add_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let external = dir.path().join("shared.mbtiles");
+        std::fs::rename(sample_pack(&lib, "shared", &[]), &external).unwrap();
+        let s = MapSettings {
+            source: "offline:shared".into(),
+            offline: vec![external.display().to_string()],
+            ..Default::default()
+        };
+        let selected = || find_pack(&lib, &s, "shared").unwrap();
+        assert!(selected().external);
+        let empty = local_packs(&lib).unwrap();
+        let local = offline_dir(&lib).join("shared.MbTiLeS");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::copy(&external, &local).unwrap();
+        let pack = selected();
+        assert!(pack.usable && !pack.external);
+        let index = local_packs(&lib).unwrap();
+        assert!(!Arc::ptr_eq(&empty, &index));
+        let listed = offline_packs(&lib, &s);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, pack.path);
+        assert!(Arc::ptr_eq(&index, &local_packs(&lib).unwrap()));
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::remove_file(&local).unwrap();
+        assert!(selected().external);
+        assert!(offline_packs(&lib, &s)[0].external);
+    }
+
+    #[tokio::test]
+    async fn pack_grid_and_version_are_checked_by_the_tile_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = std::sync::Arc::new(Library::open(dir.path()).unwrap());
+        let file = sample_pack(&lib, "local", &[("scheme", "XYZ"), ("coord", "GCJ-02")]);
+        let s = MapSettings {
+            source: "offline:local".into(),
+            ..Default::default()
+        };
+        save(&lib, &s).unwrap();
+        let app = router().with_state(lib.clone());
+        let get = |uri: String| app.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap());
+        let cfg = config_json(&lib, true).unwrap();
+        assert_eq!(cfg["coord"], "gcj02");
+        assert_eq!(cfg["offline"][0]["scheme"], "xyz");
+        let version = cfg["tile_version"].as_str().unwrap();
+        let url = format!("/api/map/tiles/2/1/0.png?s=offline%3Alocal&v={version}");
+        let resp = get(url.clone()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(to_bytes(resp.into_body(), 16).await.unwrap()[4], 0);
+        for suffix in ["", "?s=offline%3Alocal&v=0"] {
+            let resp = get(format!("/api/map/tiles/2/1/0{suffix}")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let c = rusqlite::Connection::open(&file).unwrap();
+        c.execute("DELETE FROM metadata", []).unwrap();
+        drop(c);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000))
+            .unwrap();
+        let current = config_json(&lib, true).unwrap();
+        assert_ne!(cfg["tile_version"], current["tile_version"]);
+        assert_eq!(current["coord"], "wgs84");
+        assert_eq!(current["offline"][0]["scheme"], "tms");
+        for stale in [url, "/api/map/tiles/2/1/0?s=osm&v=0".into()] {
+            let resp = get(stale).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let resp = get("/api/map/tiles/2/1/0".into()).await.unwrap();
+        assert_eq!(to_bytes(resp.into_body(), 16).await.unwrap()[4], 3);
+    }
+
+    #[test]
+    fn fallback_requires_matching_style_and_coordinates() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let s = load(&lib).unwrap();
+        let src = resolve(&s).unwrap();
+        sample_pack(&lib, "unknown", &[]);
+        sample_pack(&lib, "other", &[("source", "esri-imagery")]);
+        sample_pack(&lib, "offset", &[("alight_source", "osm"), ("coord", "gcj02")]);
+        assert!(fallback_tile(&lib, &s, &src, 2, 1, 0).is_none());
+        sample_pack(&lib, "matching", &[("source", "osm")]);
+        let tile = fallback_tile(&lib, &s, &src, 2, 1, 0).unwrap();
+        assert_eq!(image_response(tile, false).headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[tokio::test]
+    async fn versions_survive_restarts_and_change_on_each_cache_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = std::sync::Arc::new(Library::open(dir.path()).unwrap());
+        let mut s = MapSettings {
+            source: "custom".into(),
+            url_template: "https://a.example/{z}/{x}/{y}?key={key}".into(),
+            key: "sensitive-value".into(),
+            ..Default::default()
+        };
+        let original = tile_version(&s, None);
+        assert!(!original.contains(&s.key));
+        s.custom_coord = "gcj02".into();
+        let shifted = tile_version(&s, None);
+        assert_ne!(original, shifted);
+        s.url_template = "https://b.example/{z}/{x}/{y}".into();
+        assert_ne!(shifted, tile_version(&s, None));
+        save(&lib, &s).unwrap();
+        let app = router().merge(crate::media::router()).with_state(lib.clone());
+        for url in ["/api/map/cache/clear", "/api/cache/clear"] {
+            std::fs::create_dir_all(tiles_dir(&lib)).unwrap();
+            std::fs::write(tiles_dir(&lib).join("1.tile"), b"png").unwrap();
+            let before = config_json(&lib, false).unwrap();
+            assert_eq!(before["cache"]["tiles"], 1);
+            let request = Request::get("/api/map/config?lite=1").body(Body::empty()).unwrap();
+            let r = app.clone().oneshot(request).await.unwrap();
+            let lite: Value = serde_json::from_slice(&to_bytes(r.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(lite["cache"], json!({"tiles": 0, "bytes": 0}));
+            assert_eq!(lite["tile_version"], before["tile_version"]);
+            let req = Request::post(url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"kinds":["tiles"]}"#))
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+            let after = config_json(&lib, false).unwrap();
+            assert_ne!(after["tile_version"], before["tile_version"]);
+            assert_eq!(after["cache"]["tiles"], 0);
+            let reopened = Library::open(dir.path()).unwrap();
+            assert_eq!(
+                config_json(&reopened, true).unwrap()["tile_version"],
+                after["tile_version"]
+            );
+        }
+    }
 
     #[test]
     fn urls_and_presets() {

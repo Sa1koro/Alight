@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::db::now;
+use crate::library::{source_row, SOURCE_COLS};
 use crate::media::MediaClass;
 use crate::query::{Filter, VISIBLE};
 use crate::{paths, thumbs, Library};
@@ -947,44 +948,65 @@ pub fn story_prompt(s: &Story, facts: &[Facts], extra: Option<&str>) -> String {
 
 // ---------- AI-sized previews ----------
 
+/// Only fingerprint locally available content. Stills may be edited while keeping the
+/// same timestamp and size. For large videos, sample the ends instead of reading gigabytes.
+fn image_version(path: &Path, motion: bool) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || crate::volume::is_cloud_placeholder(&meta) {
+        return None;
+    }
+    if motion {
+        let quick = crate::hashing::quick_hash(path, meta.len()).ok()?;
+        Some(format!("{quick}:{:?}", meta.modified().ok()?))
+    } else {
+        crate::hashing::content_hash(path).ok()
+    }
+}
+
 impl Library {
     /// JPEG preview with long edge `edge` (clamped 256..=2048), cached under cache/ai<edge>/.
     /// Returns None for assets without a picture (audio, offline drive, cloud-only placeholder).
     pub fn ai_image(&self, asset_id: i64, edge: u32) -> Result<Option<PathBuf>> {
         let edge = edge.clamp(256, 2048);
-        let out = thumbs::cache_path(&self.cache_dir, &format!("ai{edge}"), asset_id);
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                &format!(
+                    "SELECT {SOURCE_COLS} FROM asset a JOIN file f ON f.id = a.primary_file_id
+                     WHERE a.id = ?1 AND a.hidden = 0 AND f.asset_id = a.id AND f.state = 'present' AND f.cloud = 0"
+                ),
+                [asset_id],
+                source_row,
+            )
+            .optional()?;
+        let Some(row) = row else { return Ok(None) };
+        let Some(media) = row.locate(|vid| self.locate_volume(&conn, vid)) else {
+            return Ok(None);
+        };
+        if matches!(media.class, MediaClass::Audio | MediaClass::Other) {
+            return Ok(None);
+        }
+        let mut src = media.as_source();
+        let Some(primary) = image_version(src.path, src.class.is_motion()) else {
+            return Ok(None);
+        };
+        // The path is immutable per version so a previous render cannot replace a newer
+        // attachment while its caller is reading it. Legacy ID-only cache files are ignored.
+        let mut version = blake3::Hasher::new();
+        version.update(row.thumb_key.as_deref().unwrap_or_default().as_bytes());
+        version.update(primary.as_bytes());
+        for companion in [&mut src.proxy, &mut src.live_video] {
+            if let Some(key) = companion.and_then(|path| image_version(path, true)) {
+                version.update(key.as_bytes());
+            } else {
+                *companion = None;
+            }
+        }
+        let out = thumbs::cache_path(&self.cache_dir, &format!("ai{edge}"), asset_id)
+            .with_extension(format!("{}.jpg", version.finalize().to_hex()));
         if out.is_file() {
             return Ok(Some(out));
         }
-        let conn = self.conn()?;
-        let row: Option<(i64, String, Option<i64>, i64, Option<i64>)> = conn
-            .query_row(
-                "SELECT f.id, f.media_class, a.orientation, f.cloud,
-                        (SELECT px.id FROM file px WHERE px.asset_id = a.id AND px.role = 'proxy' AND px.state = 'present' LIMIT 1)
-                 FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1",
-                [asset_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?;
-        let Some((fid, class, orientation, cloud, proxy)) = row else {
-            return Ok(None);
-        };
-        let class = MediaClass::parse(&class);
-        if cloud != 0 || matches!(class, MediaClass::Audio | MediaClass::Other) {
-            return Ok(None);
-        }
-        let Some(path) = self.file_path(&conn, fid)? else {
-            return Ok(None);
-        };
-        let proxy = match proxy {
-            Some(id) => self.file_path(&conn, id)?,
-            None => None,
-        };
-        let src = thumbs::Source {
-            proxy: proxy.as_deref(),
-            orientation,
-            ..thumbs::Source::new(&path, class)
-        };
         match thumbs::render(&src, edge, &out) {
             Ok(_) => Ok(Some(out)),
             Err(e) => {

@@ -25,6 +25,10 @@ chrono.workspace = true
 ureq = { version = "3", default-features = false, features = ["native-tls", "json", "gzip", "win-system-proxy", "socks-proxy"] }
 futures-util = { version = "0.3", default-features = false }
 base64 = "0.22"
+blake3.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Already part of ureq's win-system-proxy; used to read the per-protocol proxy setting.
