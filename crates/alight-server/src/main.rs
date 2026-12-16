@@ -807,6 +807,9 @@ struct Paging {
     limit: i64,
     #[serde(default)]
     stacked: bool,
+    /// Compute the duplicate families again instead of paging through the last computation.
+    #[serde(default)]
+    fresh: bool,
 }
 fn default_limit() -> i64 {
     100
@@ -817,7 +820,7 @@ async fn duplicates(State(lib): State<AppState>, Query(pg): Query<Paging>) -> Ap
         let c = lib.conn()?;
         if pg.stacked {
             let mounts = lib.refresh_volumes(&c)?;
-            return duplicates::page(&c, &mounts, pg.offset, pg.limit);
+            return duplicates::page(&c, &lib.db_path, &mounts, pg.offset, pg.limit, pg.fresh);
         }
         let total: i64 = c.query_row("SELECT COUNT(*) FROM dup_group", [], |r| r.get(0))?;
         let wasted: i64 = c.query_row(
@@ -916,7 +919,12 @@ async fn op_execute(
     } else {
         serde_json::from_slice(&body)?
     };
-    let v = blocking(move || lib.execute_op_confirmed(id, req.confirm_permanent_delete)).await?;
+    let v = blocking(move || {
+        let r = lib.execute_op_confirmed(id, req.confirm_permanent_delete);
+        duplicates::invalidate();
+        r
+    })
+    .await?;
     Ok(Json(json!(v)))
 }
 
@@ -958,7 +966,12 @@ async fn plan_purge(State(lib): State<AppState>, Json(b): Json<PurgeReq>) -> Api
 }
 
 async fn op_undo(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let v = blocking(move || lib.undo_op(id)).await?;
+    let v = blocking(move || {
+        let r = lib.undo_op(id);
+        duplicates::invalidate();
+        r
+    })
+    .await?;
     Ok(Json(json!(v)))
 }
 

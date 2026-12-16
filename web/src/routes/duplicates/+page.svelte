@@ -20,14 +20,15 @@
   let error = $state('');
   let generation = 0;
 
-  async function load(start = 0, initial = false): Promise<void> {
+  // `fresh` asks the server to list the duplicates again; turning a page keeps its listing.
+  async function load(start = 0, initial = false, fresh = false): Promise<void> {
     const request = ++generation;
     busy = true;
     try {
-      const result = pages.get(start) ?? await api.duplicates(start);
+      const result = pages.get(start) ?? await api.duplicates(start, fresh || !pages.size);
       if (request !== generation) return;
       if (result.groups.some((g) => !g.stacks)) throw new Error('请更新后台以按整套素材查看重复文件');
-      if (start && !result.groups.length) return load();
+      if (start && !result.groups.length) return load(0, false, true);
       if (initial) suggest(result.groups);
       pages.set(start, result);
       data = result;
@@ -49,7 +50,7 @@
     pages.clear();
     selected.clear();
     data = null;
-    load(offset, initial);
+    load(offset, initial, true);
   }
   $effect(() => {
     live.tick;
