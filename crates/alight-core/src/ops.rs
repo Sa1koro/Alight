@@ -829,13 +829,21 @@ impl Library {
         self.execute_locked(op, confirm_permanent_delete)
     }
 
-    fn lock_operation(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+    /// Indexing may be running: it steps aside at its next slice (see `gate`), so an operation
+    /// waits seconds, not until the scan has finished.
+    fn lock_operation(&self) -> Result<std::sync::RwLockWriteGuard<'_, ()>> {
+        self.ops_gate.exclusive()
+    }
+
+    /// Keep duplicate groups in step with the new layout. While indexing runs, its own pass
+    /// hashes new files; reading them here would hold the operation for as long as that takes.
+    fn dedupe_after_op(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>) -> Result<()> {
         if self.progress.snapshot().running {
-            bail!("正在扫描，请等扫描结束后再执行");
+            dedupe::rebuild_groups(conn)?;
+        } else {
+            dedupe::run(conn, mounts, &self.progress, None)?;
         }
-        self.ops_lock
-            .lock()
-            .map_err(|_| anyhow::anyhow!("文件操作异常中断，请重新启动后重试"))
+        Ok(())
     }
 
     fn execute_locked(&self, op: i64, confirm_permanent_delete: bool) -> Result<OpView> {
@@ -882,7 +890,7 @@ impl Library {
                 "UPDATE operation SET status = ?2, finished_at = ?3 WHERE id = ?1",
                 params![op, if failed == 0 { "done" } else { "partial" }, now()],
             )?;
-            dedupe::run(&mut conn, &mounts, &self.progress)?;
+            self.dedupe_after_op(&mut conn, &mounts)?;
             return self.op_view(op);
         }
         conn.execute("UPDATE operation SET status = 'running' WHERE id = ?1", [op])?;
@@ -1009,7 +1017,7 @@ impl Library {
                 )?;
                 tx.execute(
                     "UPDATE file SET volume_id = ?2, rel_path = ?3, dir_rel = ?4, name = ?5, stem_lower = ?6, state = ?7,
-                       root_id = COALESCE(?8, root_id), file_id = COALESCE(?9, file_id) WHERE id = ?1",
+                       root_id = COALESCE(?8, root_id), file_id = COALESCE(?9, file_id), seen_scan = 1 WHERE id = ?1",
                     params![fid, new_vid, new_rel, dir, name, stem, state, root, disk_id],
                 )?;
                 dirty.insert((old_vid, old_dir));
@@ -1041,7 +1049,7 @@ impl Library {
                 self.regroup_dir(&mut conn, mounts.get(vid).map(PathBuf::as_path), *vid, dir)?;
             }
         }
-        dedupe::run(&mut conn, &mounts, &self.progress)?;
+        self.dedupe_after_op(&mut conn, &mounts)?;
         self.op_view(op)
     }
 

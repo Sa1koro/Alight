@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use rusqlite::{params, Connection};
 
 use crate::db::now;
+use crate::gate::OpsGate;
 use crate::hashing;
 use crate::paths;
 use crate::progress::Progress;
@@ -23,6 +24,7 @@ fn hash_missing(
     conn: &mut Connection,
     mounts: &HashMap<i64, PathBuf>,
     progress: &Progress,
+    gate: Option<&OpsGate>,
     sql: &str,
     column: &str,
     f: impl Fn(&std::path::Path, u64) -> Result<String> + Sync,
@@ -46,38 +48,61 @@ fn hash_missing(
         .filter(|(c, _)| mounts.contains_key(&c.volume_id))
         .collect();
     progress.add_total(cands.len() as u64);
-    for chunk in cands.chunks(256) {
-        if progress.cancelled() {
-            break;
-        }
-        let results: Vec<(i64, Option<String>)> = chunk
-            .par_iter()
-            .map(|(c, size)| {
-                let path = paths::join(&mounts[&c.volume_id], &c.rel);
-                let h = f(&path, *size)
-                    .map_err(|e| progress.error(format!("无法读取 {}: {e}", path.display())))
-                    .ok();
-                progress.inc(1);
-                (c.id, h)
-            })
-            .collect();
+    let hash = |(c, size): &(Cand, u64)| {
+        let path = paths::join(&mounts[&c.volume_id], &c.rel);
+        let h = f(&path, *size)
+            .map_err(|e| progress.error(format!("无法读取 {}: {e}", path.display())))
+            .ok();
+        progress.inc(1);
+        h
+    };
+    let mut save = |results: Vec<(usize, Option<String>)>| -> Result<()> {
         let tx = conn.transaction()?;
-        for (id, h) in results {
+        for (i, h) in results {
             if let Some(h) = h {
-                tx.execute(&format!("UPDATE file SET {column} = ?2 WHERE id = ?1"), params![id, h])?;
+                tx.execute(
+                    &format!("UPDATE file SET {column} = ?2 WHERE id = ?1"),
+                    params![cands[i].0.id, h],
+                )?;
             }
         }
         tx.commit()?;
+        Ok(())
+    };
+    match gate {
+        Some(gate) => gate.sliced(&cands, 256, || progress.cancelled(), hash, save)?,
+        // Called by a file operation, which already holds the gate.
+        None => {
+            for (start, chunk) in cands.chunks(256).enumerate() {
+                if progress.cancelled() {
+                    break;
+                }
+                let results = chunk
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, cand)| (start * 256 + i, hash(cand)))
+                    .collect();
+                save(results)?;
+            }
+        }
     }
     Ok(())
 }
 
-pub fn run(conn: &mut Connection, mounts: &HashMap<i64, PathBuf>, progress: &Progress) -> Result<usize> {
+/// `gate`: the indexing pipeline passes it to step aside for file operations; a file
+/// operation, which already holds it, passes None.
+pub fn run(
+    conn: &mut Connection,
+    mounts: &HashMap<i64, PathBuf>,
+    progress: &Progress,
+    gate: Option<&OpsGate>,
+) -> Result<usize> {
     progress.set_stage("查找重复文件", 0);
     hash_missing(
         conn,
         mounts,
         progress,
+        gate,
         "SELECT id, volume_id, rel_path, size FROM file
          WHERE state = 'present' AND cloud = 0 AND quick_hash IS NULL AND size > 0 AND media_class != 'sidecar'
            AND size IN (SELECT size FROM file WHERE state = 'present' AND cloud = 0 AND size > 0 AND media_class != 'sidecar'
@@ -89,6 +114,7 @@ pub fn run(conn: &mut Connection, mounts: &HashMap<i64, PathBuf>, progress: &Pro
         conn,
         mounts,
         progress,
+        gate,
         "SELECT id, volume_id, rel_path, size FROM file
          WHERE state = 'present' AND cloud = 0 AND content_hash IS NULL AND quick_hash IS NOT NULL
            AND quick_hash IN (SELECT quick_hash FROM file WHERE state = 'present' AND cloud = 0 AND quick_hash IS NOT NULL
@@ -97,7 +123,12 @@ pub fn run(conn: &mut Connection, mounts: &HashMap<i64, PathBuf>, progress: &Pro
         |p, _| hashing::content_hash(p),
     )?;
 
-    // Rebuild exact groups from scratch; they are cheap to recompute.
+    rebuild_groups(conn)
+}
+
+/// Rebuild exact groups from scratch from the hashes already known; they are cheap to recompute.
+/// No file is read.
+pub fn rebuild_groups(conn: &mut Connection) -> Result<usize> {
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM dup_group WHERE kind = 'exact'", [])?;
     let groups: Vec<(String, i64)> = {

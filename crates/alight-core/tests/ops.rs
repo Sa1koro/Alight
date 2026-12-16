@@ -1038,3 +1038,60 @@ fn purge_that_hits_an_error_is_closed_and_can_be_planned_again() {
     assert!(qc.is_file());
     assert!(f.media.join("a/dup.png").is_file());
 }
+
+#[test]
+fn operations_run_while_indexing_and_the_scan_keeps_moved_files() {
+    let f = setup();
+    // Many new files, so the next indexing run takes a while.
+    for d in 0..20 {
+        for n in 0..60 {
+            png(&f.media.join(format!("bulk{d:02}/{n:03}.png")), [d as u8, n as u8, 7]);
+        }
+    }
+    let solo = file_id(&f.lib, "a/solo.png");
+    let asset = asset_of(&f.lib, solo);
+    let plan = f.lib.plan_move(&[asset], &f.media.join("bulk19"), None).unwrap();
+
+    std::thread::scope(|s| {
+        assert!(f.lib.progress.try_start());
+        let scan = s.spawn(|| {
+            f.lib.run_pipeline().unwrap();
+            f.lib.progress.finish();
+        });
+        // A background task no longer turns the operation away.
+        let done = f.lib.execute_op(plan.id).unwrap();
+        assert_eq!(done.status, "done", "{:?}", done.items);
+        scan.join().unwrap();
+    });
+    assert!(f.media.join("bulk19/solo.png").exists());
+    run(&f.lib);
+    let c = f.lib.conn().unwrap();
+    let (state, rel, asset_now): (String, String, i64) = c
+        .query_row("SELECT state, rel_path, asset_id FROM file WHERE id = ?1", [solo], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!((state.as_str(), rel.ends_with("bulk19/solo.png")), ("present", true));
+    assert_eq!(asset_now, asset, "the moved file keeps its asset");
+    let rows: i64 = c
+        .query_row("SELECT COUNT(*) FROM file WHERE rel_path LIKE '%solo.png' AND state = 'present'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 2, "bulk19/solo.png and sorted/solo.png, no duplicate row");
+}
+
+#[test]
+fn moved_files_count_as_seen_by_a_scan_in_progress() {
+    let f = setup();
+    let solo = file_id(&f.lib, "a/solo.png");
+    let plan = f.lib.plan_move(&[asset_of(&f.lib, solo)], &f.media.join("b"), None).unwrap();
+    // What a scan does when it starts.
+    f.lib.conn().unwrap().execute("UPDATE file SET seen_scan = 0", []).unwrap();
+    f.lib.execute_op(plan.id).unwrap();
+    let seen: i64 = f
+        .lib
+        .conn()
+        .unwrap()
+        .query_row("SELECT seen_scan FROM file WHERE id = ?1", [solo], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seen, 1);
+}

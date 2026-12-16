@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use walkdir::WalkDir;
 
+use crate::gate::OpsGate;
 use crate::media::{classify, skip_name};
 use crate::paths;
 use crate::progress::Progress;
@@ -64,7 +65,10 @@ fn preserve_unreadable(conn: &Connection, root: &RootRef, rel: &str) -> Result<(
     Ok(())
 }
 
-pub fn scan_root(conn: &mut Connection, root: &RootRef, progress: &Progress) -> Result<ScanStats> {
+/// File operations may run between slices of the walk (see `gate`). They record the new location
+/// of every file they move and mark it seen, so a file moved into a folder the walk has passed is
+/// not reported missing, and one moved into a folder still ahead is found at its new path.
+pub fn scan_root(conn: &mut Connection, root: &RootRef, progress: &Progress, gate: &OpsGate) -> Result<ScanStats> {
     let mut stats = ScanStats::default();
     conn.execute("UPDATE file SET seen_scan = 0 WHERE root_id = ?1", [root.root_id])?;
 
@@ -76,11 +80,20 @@ pub fn scan_root(conn: &mut Connection, root: &RootRef, progress: &Progress) -> 
 
     let mut new_rows: Vec<i64> = Vec::new();
     let mut ancestors = Vec::new();
+    let mut shared = gate.shared();
     let mut tx = conn.transaction()?;
     let mut in_tx = 0u32;
     for entry in walker {
         if progress.cancelled() {
             break;
+        }
+        if gate.wanted() {
+            // Step aside for a file operation, without an open write transaction.
+            tx.commit()?;
+            drop(shared);
+            shared = gate.shared();
+            tx = conn.transaction()?;
+            in_tx = 0;
         }
         let entry = match entry {
             Ok(e) => e,
@@ -213,6 +226,8 @@ pub fn scan_root(conn: &mut Connection, root: &RootRef, progress: &Progress) -> 
     if progress.cancelled() {
         return Ok(stats);
     }
+    // The rest only works on the index, but must see a consistent picture of it.
+    let _shared = shared;
     // A "new" file whose NTFS file ID, size and modification time match a file that vanished
     // (from this folder, or earlier from anywhere on the volume) was moved or renamed in Explorer:
     // keep the old row so tags, albums and notes stay with it.
