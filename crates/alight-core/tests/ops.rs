@@ -1095,3 +1095,47 @@ fn moved_files_count_as_seen_by_a_scan_in_progress() {
         .unwrap();
     assert_eq!(seen, 1);
 }
+
+#[test]
+fn an_interrupted_cross_drive_copy_removes_only_its_own_temporary_file() {
+    let CrossDrive { b, lib, .. } = &cross_drive(true);
+    let asset = asset_of(lib, file_id(lib, "trip/p.png"));
+    let plan = lib.plan_move(&[asset], &b.join("sorted"), None).unwrap();
+    assert_eq!(plan.items.len(), 2);
+    let c = lib.conn().unwrap();
+    let items: Vec<(i64, String)> = {
+        let mut st = c
+            .prepare("SELECT id, dst_rel FROM operation_item WHERE operation_id = ?1 ORDER BY seq")
+            .unwrap();
+        st.query_map([plan.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    // What a crash in the middle of copying leaves: a half-written temporary file whose name
+    // was journaled. For the first item the crash came before its disk ID was journaled; the
+    // second item's journaled ID does not match the file found there, so it is not ours.
+    let mut leftovers = Vec::new();
+    for (n, (id, dst_rel)) in items.iter().enumerate() {
+        let dir = dst_rel.rsplit_once('/').map_or("", |(d, _)| d);
+        let rel = format!("{dir}/.{id}-1.alight-partial");
+        leftovers.push((*id, rel, n == 1));
+    }
+    // dst_rel is relative to the drive, and every target is in b/sorted.
+    let mount = |rel: &str| -> PathBuf { b.join("sorted").join(rel.rsplit('/').next().unwrap()) };
+    for (id, rel, foreign) in &leftovers {
+        std::fs::write(mount(rel), b"half").unwrap();
+        c.execute(
+            "UPDATE operation_item SET status = 'in_progress', partial_rel = ?2, partial_id = ?3 WHERE id = ?1",
+            rusqlite::params![id, rel, foreign.then_some("not-this-file")],
+        )
+        .unwrap();
+    }
+    c.execute("UPDATE operation SET status = 'running' WHERE id = ?1", [plan.id]).unwrap();
+    assert_eq!(lib.recover_ops().unwrap(), vec![plan.id]);
+    let view = lib.op_view(plan.id).unwrap();
+    assert_eq!(view.status, "done", "{:?}", view.items);
+    assert!(b.join("sorted/p.png").is_file() && b.join("sorted/p.png.json").is_file());
+    assert!(!mount(&leftovers[0].1).exists(), "our own leftover is removed");
+    assert!(mount(&leftovers[1].1).exists(), "a file that is not ours stays");
+}
