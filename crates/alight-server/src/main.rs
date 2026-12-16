@@ -53,7 +53,9 @@ enum Cmd {
 }
 
 mod ai;
+mod duplicates;
 mod map;
+mod map_points;
 mod mcp;
 mod media;
 mod organize;
@@ -164,7 +166,7 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         .route("/api/assets/{id}/view", get(asset_view))
         .route("/api/files/{id}/content", get(file_content))
         .route("/api/duplicates", get(duplicates))
-        .route("/api/map/points", get(map_points))
+        .route("/api/map/points", get(map_points::map_points))
         .route("/api/facets", get(facets))
         .route("/api/folders", get(folders))
         .route("/api/assets", get(list_assets))
@@ -482,16 +484,25 @@ struct Ids {
 }
 
 /// Timeline rows for a set of assets (map side panel), newest first.
-async fn assets_brief(State(lib): State<AppState>, Json(body): Json<Ids>) -> ApiResult<Json<Value>> {
+async fn assets_brief(
+    State(lib): State<AppState>,
+    Query(filter): Query<Filter>,
+    Json(body): Json<Ids>,
+) -> ApiResult<Json<Value>> {
     let rows = blocking(move || {
         let c = lib.conn()?;
+        let (conditions, params) = filter.sql();
         let mut out = Vec::new();
         for chunk in body.ids.chunks(900) {
             let mut st = c.prepare(&format!(
-                "SELECT {TIMELINE_COLS} FROM {TIMELINE_FROM} WHERE {VISIBLE} AND a.id IN ({})",
+                "SELECT {TIMELINE_COLS} FROM {TIMELINE_FROM} WHERE {conditions} AND a.id IN ({})",
                 vec!["?"; chunk.len()].join(",")
             ))?;
-            let rows = st.query_map(rusqlite::params_from_iter(chunk.iter()), timeline_row)?;
+            let ids = chunk.iter().copied().map(rusqlite::types::Value::Integer);
+            let rows = st.query_map(
+                rusqlite::params_from_iter(params.iter().cloned().chain(ids)),
+                timeline_row,
+            )?;
             for r in rows {
                 out.push(r?);
             }
@@ -794,6 +805,8 @@ struct Paging {
     offset: i64,
     #[serde(default = "default_limit")]
     limit: i64,
+    #[serde(default)]
+    stacked: bool,
 }
 fn default_limit() -> i64 {
     100
@@ -802,6 +815,10 @@ fn default_limit() -> i64 {
 async fn duplicates(State(lib): State<AppState>, Query(pg): Query<Paging>) -> ApiResult<Json<Value>> {
     let v = blocking(move || {
         let c = lib.conn()?;
+        if pg.stacked {
+            let mounts = lib.refresh_volumes(&c)?;
+            return duplicates::page(&c, &mounts, pg.offset, pg.limit);
+        }
         let total: i64 = c.query_row("SELECT COUNT(*) FROM dup_group", [], |r| r.get(0))?;
         let wasted: i64 = c.query_row(
             "SELECT COALESCE(SUM(g.size * (SELECT COUNT(*) - 1 FROM dup_member m WHERE m.group_id = g.id)), 0) FROM dup_group g",
@@ -835,37 +852,6 @@ async fn duplicates(State(lib): State<AppState>, Query(pg): Query<Paging>) -> Ap
             out.push(json!({ "id": gid, "kind": kind, "size": size, "members": members }));
         }
         Ok(json!({ "total": total, "wasted_bytes": wasted, "groups": out }))
-    })
-    .await?;
-    Ok(Json(v))
-}
-
-#[derive(Deserialize)]
-struct PointParams {
-    #[serde(flatten)]
-    filter: Filter,
-    /// "gcj02" shifts the points to match maps made in mainland China (高德).
-    coord: Option<String>,
-}
-
-async fn map_points(State(lib): State<AppState>, Query(q): Query<PointParams>) -> ApiResult<Json<Value>> {
-    let v = blocking(move || {
-        let c = lib.conn()?;
-        let gcj = q.coord.as_deref() == Some("gcj02");
-        let (w, p) = q.filter.sql();
-        let mut st = c.prepare(&format!(
-            "SELECT a.id, a.latitude, a.longitude FROM asset a WHERE {w} AND a.latitude IS NOT NULL"
-        ))?;
-        let rows = st
-            .query_map(rusqlite::params_from_iter(p), |r| {
-                let (mut lat, mut lon): (f64, f64) = (r.get(1)?, r.get(2)?);
-                if gcj {
-                    (lat, lon) = map::wgs_to_gcj(lat, lon);
-                }
-                Ok(json!([r.get::<_, i64>(0)?, lat, lon]))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(json!(rows))
     })
     .await?;
     Ok(Json(v))
@@ -943,6 +929,7 @@ async fn quarantine(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
 struct PurgeReq {
     #[serde(default)]
     op_ids: Vec<i64>,
+    stack_keys: Option<Vec<String>>,
     #[serde(default)]
     all: bool,
     /// Also delete files for which no other copy could be confirmed.
@@ -955,12 +942,16 @@ struct PurgeReq {
 /// `confirm_permanent_delete`.
 async fn plan_purge(State(lib): State<AppState>, Json(b): Json<PurgeReq>) -> ApiResult<Json<Value>> {
     let v = blocking(move || {
-        lib.plan_purge(&alight_core::purge::PurgeRequest {
+        let request = alight_core::purge::PurgeRequest {
             op_ids: b.op_ids,
             all: b.all,
             include_unverified: b.include_unverified,
             note: b.note,
-        })
+        };
+        match b.stack_keys {
+            Some(keys) => lib.plan_purge_stacks(&request, &keys),
+            None => lib.plan_purge(&request),
+        }
     })
     .await?;
     Ok(Json(json!(v)))

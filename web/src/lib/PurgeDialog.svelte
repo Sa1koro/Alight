@@ -1,9 +1,9 @@
 <script lang="ts">
   // Emptying the quarantine: the one place where files are deleted for good.
   // The server plans first (nothing is touched), every file is listed here, and the deletion
-  // only runs after the user ticks the confirmation and presses the red button.
+  // only runs after the user confirms the list. Possible last copies need an extra acknowledgement.
   import { onDestroy, onMount } from 'svelte';
-  import { ApiError, ops, fmtBytes, itemStatusLabel, type OpView } from './api';
+  import { ApiError, ops, fmtBytes, itemStatusLabel, type OpView, type PurgeScope } from './api';
   import Sheet from './Sheet.svelte';
   import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
@@ -11,22 +11,24 @@
 
   let {
     request,
+    allowedFiles,
     onclose
   }: {
-    /** Which batches to empty: operation numbers, or everything. */
-    request: { op_ids?: number[]; all?: boolean };
+    request: PurgeScope;
+    /** A partial selection must not expand if a server ignores stack_keys. */
+    allowedFiles?: ReadonlyMap<string, number>;
     onclose: (changed: boolean) => void;
   } = $props();
 
   /** `lost`: the server stopped answering during the run, so how far it got is not known. */
   let phase = $state<'planning' | 'review' | 'running' | 'done' | 'lost'>('planning');
-  let plan = $state<OpView | null>(null);
+  let plan = $state.raw<OpView | null>(null);
   let error = $state('');
   /** Also delete files for which no other copy could be confirmed (off unless the user asks). */
   let includeUnverified = $state(false);
-  let understood = $state(false);
   let understoodLast = $state(false);
   let shown = $state(300);
+  let shownProblems = $state(100);
   /** Files dealt with so far while running. */
   let finished = $state(0);
   /** The connection broke during the run; progress is read back from the journal and the dialog may be closed. */
@@ -52,14 +54,18 @@
     plan = null;
     phase = 'planning';
     error = '';
-    understood = false;
     understoodLast = false;
     shown = 300;
+    shownProblems = 100;
     discard(old);
     try {
       const p = await ops.planPurge({ ...request, include_unverified: includeUnverified });
       // Closed or re-planned meanwhile: this plan is not shown to anyone, so it must not stay around.
       if (my !== gen || !alive) return discard(p);
+      if (request.stack_keys && (!allowedFiles || p.items.some((item) => allowedFiles.get(item.src) !== item.size))) {
+        discard(p);
+        throw new ApiError('删除清单与所选文件不符，请关闭窗口后重新清点隔离区。');
+      }
       plan = p;
     } catch (e) {
       if (my === gen) error = String(e);
@@ -89,9 +95,9 @@
 
   /** Planned files that may be the last copy (only present after the user asked to include them). */
   const risky = $derived(plan?.status === 'planned' ? plan.items.filter((i) => i.error) : []);
-  const items = $derived(plan ? [...plan.items].sort((a, b) => Number(!!b.error) - Number(!!a.error) || a.seq - b.seq) : []);
+  const items = $derived(risky.length && plan ? [...risky, ...plan.items.filter((i) => !i.error)] : plan?.items ?? []);
   const canRun = $derived(
-    phase === 'review' && !!plan && plan.status === 'planned' && plan.items.length > 0 && understood && (risky.length === 0 || understoodLast)
+    phase === 'review' && plan?.status === 'planned' && plan.items.length > 0 && (!risky.length || (includeUnverified && understoodLast))
   );
   const deleted = $derived(plan?.items.filter((i) => i.status === 'done') ?? []);
   const kept = $derived(plan?.items.filter((i) => i.status !== 'done') ?? []);
@@ -114,7 +120,7 @@
   }
 
   async function run() {
-    if (!canRun || !plan) return;
+    if (phase !== 'review' || !canRun || !plan) return;
     const id = plan.id;
     const problems = plan.problems;
     const total = plan.items.length;
@@ -199,6 +205,7 @@
       }
       if (v.status === 'planned') {
         // It never started.
+        understoodLast = false;
         error = refused ? String(e) : '刚才的请求没有得到后台的答复，删除还没有开始。请再点一次。';
         phase = 'review';
       } else if (v.status === 'discarded') {
@@ -228,13 +235,13 @@
 <svelte:window onpagehide={pageHidden} onpageshow={pageShown} />
 
 <Sheet
-  title={phase === 'done' ? (kept.length ? '清理结束' : '清理完成') : phase === 'lost' ? '清理结果未知' : '永久删除隔离区里的文件'}
+  title={phase === 'done' ? (kept.length ? '清理结束' : '清理完成') : phase === 'lost' ? '清理结果未知' : '隔离区删除清单'}
   onclose={close}
   dismissable={phase !== 'running' || detached}
   width={820}
 >
   {#if phase === 'planning'}
-    <p class="muted wait"><LoaderCircle size={16} class="spin" /> 正在清点隔离区里的文件，并逐个确认它们在别处还有一份…</p>
+    <p class="muted wait"><LoaderCircle size={16} class="spin" /> 正在逐个核对所选文件的副本…</p>
   {:else if phase === 'lost'}
     <div class="result lost">
       <TriangleAlert size={22} />
@@ -264,15 +271,17 @@
           </li>
         {/each}
       </ul>
+      {#if shown < kept.length}
+        <button class="link" onclick={() => (shown += 500)}>再显示 {Math.min(500, kept.length - shown).toLocaleString()} 个</button>
+      {/if}
     {/if}
   {:else}
-    <div class="danger-box">
-      <TriangleAlert size={20} />
-      <div>
-        <b>这些文件会从硬盘上永久删除，不进回收站，也不能撤销。</b>
-        <div class="small">删除前请看一遍下面的清单。确认之前，硬盘上什么都不会改动。</div>
+    {#if phase === 'review' && plan?.items.length}
+      <div class="danger-box">
+        <TriangleAlert size={20} />
+        <b>清单中的文件将被永久删除，无法撤销，也不会进入回收站。</b>
       </div>
-    </div>
+    {/if}
 
     {#if error}<p class="bad">{error}</p>{/if}
 
@@ -288,38 +297,39 @@
       {:else if plan.items.length}
         <p class="lead tnum">
           将删除 <b>{plan.items.length.toLocaleString()}</b> 个文件，释放 <b>{fmtBytes(plan.total_bytes)}</b>。
-          {#if !risky.length}每一个都已经确认在别处还有一份。{/if}
+          {#if !risky.length}已确认每个文件都有副本。{/if}
         </p>
       {:else}
-        <p class="lead">没有可以删除的文件{plan.problems.length ? '：下面这些都被保留了。' : '，隔离区里选中的批次是空的。'}</p>
+        <p class="lead">当前选择中没有可删除的文件。</p>
       {/if}
 
       {#if plan.problems.length && phase === 'review'}
         <div class="left-out">
-          <b class="tnum">{plan.problems.length.toLocaleString()} 项被留下，不会删除</b>
-          <div class="muted small">栖光没能确认它们在别处还有一份（或者现在不能动），为了安全先留在隔离区。</div>
+          <b class="tnum">已保留 {plan.problems.length.toLocaleString()} 项</b>
           <details>
-            <summary>查看是哪些，以及原因</summary>
+            <summary>查看文件和保留原因</summary>
             <ul class="list">
-              {#each plan.problems.slice(0, 300) as p}
+              {#each plan.problems.slice(0, shownProblems) as p}
                 <li><div class="mono path">{p.path}</div><span class="warn small">{p.reason}</span></li>
               {/each}
             </ul>
-            {#if plan.problems.length > 300}<p class="muted small">还有 {(plan.problems.length - 300).toLocaleString()} 项没有列出。</p>{/if}
+            {#if plan.problems.length > shownProblems}
+              <button class="link" onclick={() => (shownProblems += 100)}>再显示 {Math.min(100, plan.problems.length - shownProblems)} 项</button>
+            {/if}
           </details>
           {#if !includeUnverified}
-            <button class="link danger" onclick={() => setInclude(true)}>我检查过了，把无法确认还有另一份的文件也一起删除…</button>
+            <button class="link danger" onclick={() => setInclude(true)}>将未确认有副本的文件也加入清单…</button>
           {/if}
         </div>
       {/if}
       {#if includeUnverified && phase === 'review'}
         <p class="small">
           {#if risky.length}
-            <span class="bad">清单里有 {risky.length.toLocaleString()} 个文件可能是最后一份（标红的）。</span>
+            <span class="bad">标红的 {risky.length.toLocaleString()} 个文件可能是最后一份。</span>
           {:else}
             没有发现无法确认的文件。
           {/if}
-          <button class="link" onclick={() => setInclude(false)}>改回只删除确认过的</button>
+          <button class="link" onclick={() => setInclude(false)}>仅删除已确认有副本的文件</button>
         </p>
       {/if}
 
@@ -344,12 +354,9 @@
         {/if}
       {/if}
 
-      {#if phase === 'review' && plan.items.length}
+      {#if phase === 'review' && risky.length}
         <div class="confirm">
-          <label><input type="checkbox" bind:checked={understood} /> 我看过清单了，明白这 {plan.items.length.toLocaleString()} 个文件会被永久删除、无法恢复</label>
-          {#if risky.length}
-            <label class="bad"><input type="checkbox" bind:checked={understoodLast} /> 其中 {risky.length.toLocaleString()} 个可能是最后一份，我确认它们也不要了</label>
-          {/if}
+          <label class="bad"><input type="checkbox" bind:checked={understoodLast} /> 我确认永久删除这 {risky.length.toLocaleString()} 个可能仅存的文件</label>
         </div>
       {/if}
     {/if}
@@ -364,7 +371,7 @@
         {#if phase === 'running'}
           <LoaderCircle size={15} class="spin" />正在删除…
         {:else}
-          永久删除{plan?.items.length ? ` ${plan.items.length.toLocaleString()} 个文件` : ''}
+          确认永久删除{plan?.items.length ? ` ${plan.items.length.toLocaleString()} 个文件` : ''}
         {/if}
       </button>
     {/if}
@@ -377,7 +384,6 @@
   .danger-box { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; line-height: 1.6;
     background: color-mix(in srgb, var(--bad) 11%, transparent); border: 1px solid color-mix(in srgb, var(--bad) 38%, transparent); }
   .danger-box > :global(svg) { color: var(--bad); flex: none; margin-top: 2px; }
-  .danger-box .small { opacity: .85; }
   .left-out { margin: 10px 0; padding: 10px 14px; border-radius: 12px; background: var(--panel-2); line-height: 1.6; display: flex; flex-direction: column; gap: 2px; align-items: flex-start; }
   .left-out details { align-self: stretch; }
   .left-out summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 4px 0; }
@@ -402,4 +408,8 @@
   button.destroy:hover:not(:disabled) { filter: brightness(1.08); }
   button.destroy:disabled { opacity: .45; }
   button.link.danger { color: var(--bad); text-align: left; white-space: normal; }
+  @media (max-width: 480px) {
+    button.destroy { white-space: normal; line-height: 1.3; padding: 4px 8px; }
+    .files li { column-gap: 8px; }
+  }
 </style>

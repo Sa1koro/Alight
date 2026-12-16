@@ -1,5 +1,5 @@
 // WGS-84 -> GCJ-02, the shifted coordinates that maps made in mainland China are drawn in.
-// Same formula as the server (map.rs); used for a single position the server did not convert.
+// Same formula as the server (map.rs); used for the camera and a focused position.
 const A = 6378245.0;
 const EE = 0.006693421622965943;
 
@@ -24,4 +24,16 @@ export function wgsToGcj(lat: number, lon: number): [number, number] {
   dLat = (dLat * 180) / (((A * (1 - EE)) / (magic * sqrtMagic)) * PI);
   dLon = (dLon * 180) / ((A / sqrtMagic) * cos(radLat) * PI);
   return [lat + dLat, lon + dLon];
+}
+
+/** Keep the camera on the same ground position when leaving a GCJ-02 source. */
+export function gcjToWgs(lat: number, lon: number): [number, number] {
+  let y = lat;
+  let x = lon;
+  for (let i = 0; i < 5; i++) {
+    const [projectedLat, projectedLon] = wgsToGcj(y, x);
+    y += lat - projectedLat;
+    x += lon - projectedLon;
+  }
+  return [y, x];
 }

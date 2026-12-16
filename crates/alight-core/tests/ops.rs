@@ -88,6 +88,137 @@ fn quarantine_keeps_a_copy_and_undoes() {
     assert_eq!(state, "present");
 }
 
+fn paired_photos() -> Fixture {
+    let f = setup();
+    for dir in ["keep", "drop"] {
+        let folder = f.media.join(dir);
+        png(&folder.join("pair.JPG"), [10, 20, 30]);
+        std::fs::write(folder.join("pair.NEF"), [9u8; 1024]).unwrap();
+        std::fs::write(folder.join("pair.xmp"), b"matching annotation").unwrap();
+    }
+    std::fs::write(f.media.join("drop/pair.AAE"), b"unique edit").unwrap();
+    run(&f.lib);
+    f
+}
+
+#[test]
+fn selecting_either_duplicate_group_includes_the_whole_asset_and_sidecars() {
+    let f = paired_photos();
+    let jpg = file_id(&f.lib, "drop/pair.JPG");
+    let raw = file_id(&f.lib, "drop/pair.NEF");
+    let keep = file_id(&f.lib, "keep/pair.JPG");
+    let c = f.lib.conn().unwrap();
+    let groups: i64 = c
+        .query_row(
+            "SELECT COUNT(DISTINCT group_id) FROM dup_member WHERE file_id IN (?1, ?2)",
+            [jpg, raw],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(groups, 2, "JPG and RAW can be on separate result pages");
+    let plan = f.lib.plan_quarantine(&[jpg], true, None).unwrap();
+    assert_eq!(plan.items.len(), 4, "{:?}", plan.problems);
+    let raw_plan = f.lib.plan_quarantine(&[raw, raw], true, None).unwrap();
+    assert_eq!(raw_plan.items.len(), 4);
+    assert!(raw_plan.items.iter().any(|i| i.file_id == Some(jpg)));
+    assert!(f
+        .lib
+        .plan_quarantine(&[keep, raw], true, None)
+        .unwrap()
+        .items
+        .is_empty());
+    let done = f.lib.execute_op(plan.id).unwrap();
+    assert_eq!(done.status, "done", "{:?}", done.items);
+    let view = f.lib.quarantine().unwrap();
+    assert_eq!(view.batches[0].stacks.len(), 1);
+    let stack = &view.batches[0].stacks[0];
+    assert_eq!(stack.bytes, plan.total_bytes);
+    assert_eq!(stack.files.len(), 4);
+    assert!(stack
+        .files
+        .iter()
+        .all(|file| plan.items.iter().any(|item| item.dst == file.path)));
+    let purge = f
+        .lib
+        .plan_purge_stacks(&purge_all(false), std::slice::from_ref(&stack.key))
+        .unwrap();
+    assert_eq!(purge.items.len(), 3, "{:?}", purge.problems);
+    assert!(purge.items.iter().any(|i| i.src.ends_with("pair.xmp")));
+    assert!(purge.problems[0].path.ends_with("pair.AAE"));
+    f.lib.execute_op_confirmed(purge.id, true).unwrap();
+    let remaining = f.lib.quarantine().unwrap();
+    assert_eq!(remaining.files, 1);
+    assert_eq!(remaining.batches[0].stacks[0].key, stack.key);
+    assert_eq!(remaining.batches[0].stacks[0].files[0].name, "pair.AAE");
+}
+
+#[test]
+fn unique_or_changed_raw_keeps_the_entire_asset_in_place() {
+    let f = paired_photos();
+    let jpg = file_id(&f.lib, "drop/pair.JPG");
+    let plan = f.lib.plan_quarantine(&[jpg], true, None).unwrap();
+    let kept = f.media.join("keep/pair.NEF");
+    let mtime = kept.metadata().unwrap().modified().unwrap();
+    change_one_byte(&kept);
+    std::fs::File::options()
+        .write(true)
+        .open(&kept)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let stale = f.lib.execute_op(plan.id).unwrap();
+    assert_eq!(stale.status, "partial");
+    assert!(stale
+        .items
+        .iter()
+        .all(|item| item.status == "skipped" && Path::new(&item.src).exists()));
+    assert!(f.lib.quarantine().unwrap().batches.is_empty());
+    run(&f.lib);
+    let refused = f.lib.plan_quarantine(&[jpg], true, None).unwrap();
+    assert!(refused.items.is_empty());
+    assert!(refused.problems.iter().any(|p| p.reason.contains("pair.NEF")));
+    std::fs::rename(kept, f._tmp.path().join("outside.NEF")).unwrap();
+    run(&f.lib);
+    let unique = f.lib.plan_quarantine(&[jpg], true, None).unwrap();
+    assert!(unique.items.is_empty());
+    assert!(unique
+        .problems
+        .iter()
+        .any(|p| p.reason.contains("pair.NEF") && p.reason.contains("一份")));
+    let manual = f.lib.plan_quarantine(&[jpg], false, None).unwrap();
+    assert_eq!(f.lib.execute_op(manual.id).unwrap().status, "done");
+}
+
+#[test]
+fn legacy_quarantine_plans_recheck_each_kept_copy_even_without_journal_hashes() {
+    let f = paired_photos();
+    let photo = file_id(&f.lib, "drop/pair.JPG");
+    let other = file_id(&f.lib, "b/dup.png");
+    let plan = f.lib.plan_quarantine(&[photo, other], true, None).unwrap();
+    assert_eq!(plan.items.len(), 5);
+    f.lib
+        .conn()
+        .unwrap()
+        .execute(
+            "UPDATE operation_item SET hash = NULL WHERE operation_id = ?1",
+            [plan.id],
+        )
+        .unwrap();
+    std::fs::rename(f.media.join("keep/pair.NEF"), f._tmp.path().join("missing.NEF")).unwrap();
+    let result = f.lib.execute_op(plan.id).unwrap();
+    assert_eq!(result.status, "partial");
+    for item in &result.items {
+        if item.file_id == Some(other) {
+            assert_eq!(item.status, "done");
+            assert!(Path::new(&item.dst).is_file());
+        } else {
+            assert_eq!(item.status, "skipped");
+            assert!(Path::new(&item.src).is_file());
+            assert!(item.error.as_deref().unwrap().contains("pair.NEF"));
+        }
+    }
+}
+
 #[test]
 fn move_takes_sidecars_renames_on_conflict_and_undoes() {
     let f = setup();
@@ -140,6 +271,107 @@ fn changed_files_are_skipped_and_outside_targets_refused() {
 }
 
 #[test]
+fn undo_retries_only_files_not_yet_restored() {
+    let f = setup();
+    let photo = file_id(&f.lib, "a/solo.png");
+    let asset = asset_of(&f.lib, photo);
+    let plan = f.lib.plan_move(&[asset], &f.media.join("new"), None).unwrap();
+    f.lib.execute_op(plan.id).unwrap();
+    let old_path = f.media.join("a/solo.png");
+    png(&old_path, [12, 34, 56]);
+    let partial = f.lib.undo_op(plan.id).unwrap();
+    assert_eq!(partial.status, "partial");
+    assert_eq!(partial.items.iter().filter(|i| i.status == "skipped").count(), 1);
+    assert!(f.media.join("a/solo.png.json").exists());
+    assert!(f.lib.op_view(plan.id).unwrap().undoable);
+
+    // A new file in the vacated sidecar path must be left alone on retry.
+    let new_sidecar = f.media.join("new/solo.png.json");
+    std::fs::write(&new_sidecar, b"unrelated").unwrap();
+    std::fs::rename(&old_path, f.media.join("a/other.png")).unwrap();
+    let retry = f.lib.undo_op(plan.id).unwrap();
+    assert_eq!(retry.status, "done");
+    assert_eq!(retry.items.len(), 1);
+    assert_eq!(retry.items[0].file_id, Some(photo));
+    assert_eq!(std::fs::read(new_sidecar).unwrap(), b"unrelated");
+    assert!(old_path.is_file());
+    assert_eq!(f.lib.op_view(plan.id).unwrap().status, "undone");
+    assert!(f.lib.undo_op(plan.id).is_err());
+}
+
+#[test]
+fn recovery_reopens_legacy_undo_that_skipped_a_file() {
+    let f = setup();
+    let b = file_id(&f.lib, "b/dup.png");
+    let op = f.lib.plan_quarantine(&[b], true, None).unwrap();
+    f.lib.execute_op(op.id).unwrap();
+    let src = f.media.join("b/dup.png");
+    png(&src, [1, 2, 3]);
+    let undo = f.lib.undo_op(op.id).unwrap();
+    assert_eq!(undo.items[0].status, "skipped");
+    let c = f.lib.conn().unwrap();
+    c.execute("UPDATE operation SET status='undone' WHERE id=?1", [op.id])
+        .unwrap();
+    c.execute("UPDATE operation SET status='done' WHERE id=?1", [undo.id])
+        .unwrap();
+    assert!(f.lib.recover_ops().unwrap().is_empty());
+    assert!(f.lib.op_view(op.id).unwrap().undoable);
+    assert_eq!(f.lib.op_view(undo.id).unwrap().status, "partial");
+    std::fs::rename(&src, f.media.join("b/other.png")).unwrap();
+    assert_eq!(f.lib.undo_op(op.id).unwrap().status, "done");
+    assert!(src.is_file());
+}
+
+#[test]
+fn missing_index_entries_reserve_names_during_move_and_do_not_break_recovery() {
+    let f = setup();
+    let source = file_id(&f.lib, "a/dup.png");
+    let target = file_id(&f.lib, "b/dup.png");
+    let target_asset = asset_of(&f.lib, target);
+    f.lib
+        .tag_assets(&[target_asset], &["keep".into()], &[], "manual")
+        .unwrap();
+    let old = f.media.join("b/dup.png");
+    let outside = f._tmp.path().join("outside.png");
+    std::fs::rename(&old, &outside).unwrap();
+    run(&f.lib);
+    let plan = f
+        .lib
+        .plan_move(&[asset_of(&f.lib, source)], &f.media.join("b"), None)
+        .unwrap();
+    assert!(plan.items[0].dst.ends_with("dup (1).png"));
+    assert_eq!(f.lib.execute_op(plan.id).unwrap().status, "done");
+    assert!(f.media.join("b/dup (1).png").is_file());
+    f.lib.undo_op(plan.id).unwrap();
+
+    // Recreate the pre-fix crash window: disk rename committed, index update
+    // rolled back after the old missing row hit UNIQUE(volume_id, rel_path).
+    let interrupted = f
+        .lib
+        .plan_move(&[asset_of(&f.lib, source)], &f.media.join("b"), None)
+        .unwrap();
+    let c = f.lib.conn().unwrap();
+    c.execute("UPDATE operation SET status='running' WHERE id=?1", [interrupted.id])
+        .unwrap();
+    c.execute(
+        "UPDATE operation_item SET status='in_progress', dst_rel=(SELECT rel_path FROM file WHERE id=?2)
+         WHERE operation_id=?1",
+        [interrupted.id, target],
+    )
+    .unwrap();
+    std::fs::rename(f.media.join("a/dup.png"), &old).unwrap();
+    assert_eq!(f.lib.recover_ops().unwrap(), vec![interrupted.id]);
+    assert!(f.lib.recover_ops().unwrap().is_empty());
+    assert_eq!(f.lib.op_view(interrupted.id).unwrap().status, "done");
+    assert_eq!(file_id(&f.lib, "b/dup.png"), source);
+    std::fs::rename(outside, f.media.join("b/restored.png")).unwrap();
+    run(&f.lib);
+    assert_eq!(file_id(&f.lib, "b/restored.png"), target);
+    assert_eq!(asset_of(&f.lib, target), target_asset);
+    assert_eq!(f.lib.asset_tags(&c, target_asset).unwrap()[0].name, "keep");
+}
+
+#[test]
 fn explorer_move_keeps_tags() {
     let t = tempfile::tempdir().unwrap();
     let media = t.path().join("media");
@@ -179,27 +411,59 @@ fn run(lib: &Library) {
     lib.progress.finish();
 }
 
-#[test]
-fn cross_drive_move_copies_verifies_sets_aside_and_undoes() {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
-        return;
-    };
+struct CrossDrive {
+    _tmp: tempfile::TempDir,
+    _other: tempfile::TempDir,
+    a: PathBuf,
+    b: PathBuf,
+    lib: Library,
+}
+
+fn cross_drive(with_sidecar: bool) -> CrossDrive {
     let t = tempfile::tempdir().unwrap();
-    if std::fs::metadata(other.path()).unwrap().dev() == std::fs::metadata(t.path()).unwrap().dev() {
-        return; // no second filesystem available
-    }
+    #[cfg(unix)]
+    let other = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap();
+    #[cfg(windows)]
+    let other = tempfile::tempdir().unwrap();
     let a = t.path().join("a");
     let b = other.path().join("b");
     png(&a.join("trip/p.png"), [1, 2, 3]);
-    std::fs::write(a.join("trip/p.png.json"), br#"{"title":"p"}"#).unwrap();
+    if with_sidecar {
+        std::fs::write(a.join("trip/p.png.json"), br#"{"title":"p"}"#).unwrap();
+    }
     std::fs::create_dir_all(b.join("sorted")).unwrap();
     let lib = Library::open(&t.path().join("lib")).unwrap();
     lib.add_root(&a).unwrap();
+    // A real second filesystem when available. Single-volume CI runners use
+    // the supported path-based volume mapping for the source in this test DB.
+    if alight_core::volume::identify(&a).unwrap().key == alight_core::volume::identify(&b).unwrap().key {
+        let scheme = if cfg!(windows) { "path" } else { "posix" };
+        let conn = lib.conn().unwrap();
+        conn.execute(
+            "UPDATE volume SET volume_key = ?1",
+            [format!("{scheme}:{}", a.display())],
+        )
+        .unwrap();
+        conn.execute("UPDATE library_root SET rel_path = ''", []).unwrap();
+    }
     lib.add_root(&b).unwrap();
     run(&lib);
-    let f = file_id(&lib, "trip/p.png");
-    let asset = asset_of(&lib, f);
+    CrossDrive {
+        _tmp: t,
+        _other: other,
+        a,
+        b,
+        lib,
+    }
+}
+
+#[test]
+fn cross_drive_move_copies_verifies_sets_aside_and_undoes() {
+    let CrossDrive { a, b, lib, .. } = &cross_drive(true);
+    let f = file_id(lib, "trip/p.png");
+    let asset = asset_of(lib, f);
     lib.tag_assets(&[asset], &["keep".into()], &[], "manual").unwrap();
 
     let plan = lib.plan_move(&[asset], &b.join("sorted"), None).unwrap();
@@ -211,6 +475,9 @@ fn cross_drive_move_copies_verifies_sets_aside_and_undoes() {
     assert!(!a.join("trip/p.png").exists());
     let aside = a.join(format!(".alight-quarantine/{}/trip/p.png", plan.id));
     assert!(aside.is_file(), "original must be set aside, not deleted");
+    let before = lib.quarantine().unwrap();
+    assert_eq!(before.batches[0].stacks.len(), 1);
+    assert_eq!(before.batches[0].stacks[0].files.len(), 2);
     assert!(a
         .join(format!(".alight-quarantine/{}/manifest.json", plan.id))
         .is_file());
@@ -228,6 +495,10 @@ fn cross_drive_move_copies_verifies_sets_aside_and_undoes() {
     assert!(a.join("trip/p.png").is_file() && a.join("trip/p.png.json").is_file());
     assert!(!b.join("sorted/p.png").exists());
     assert!(b.join(format!(".alight-quarantine/{}/sorted/p.png", undo.id)).is_file());
+    let after = lib.quarantine().unwrap();
+    assert_eq!(after.batches[0].stacks.len(), 1);
+    assert_eq!(after.batches[0].stacks[0].files.len(), 2);
+    assert_ne!(after.batches[0].stacks[0].key, before.batches[0].stacks[0].key);
     let rel: String = c
         .query_row("SELECT rel_path FROM file WHERE id = ?1", [f], |r| r.get(0))
         .unwrap();
@@ -235,7 +506,7 @@ fn cross_drive_move_copies_verifies_sets_aside_and_undoes() {
     let tags: i64 = c
         .query_row(
             "SELECT COUNT(*) FROM asset_tag WHERE asset_id = ?1",
-            [asset_of(&lib, f)],
+            [asset_of(lib, f)],
             |r| r.get(0),
         )
         .unwrap();
@@ -300,6 +571,117 @@ fn purge_all(include_unverified: bool) -> PurgeRequest {
         include_unverified,
         ..Default::default()
     }
+}
+
+#[test]
+fn stack_selection_only_purges_the_requested_assets_across_batches() {
+    let f = setup();
+    png(&f.media.join("c/dup.png"), [255, 0, 0]);
+    for dir in ["a", "b"] {
+        png(&f.media.join(dir).join("other.png"), [1, 2, 3]);
+    }
+    run(&f.lib);
+    let first = [file_id(&f.lib, "b/dup.png"), file_id(&f.lib, "b/other.png")];
+    let op1 = f.lib.plan_quarantine(&first, true, None).unwrap();
+    f.lib.execute_op(op1.id).unwrap();
+    let op2 = f
+        .lib
+        .plan_quarantine(&[file_id(&f.lib, "c/dup.png")], true, None)
+        .unwrap();
+    f.lib.execute_op(op2.id).unwrap();
+    let view = f.lib.quarantine().unwrap();
+    assert_eq!(view.batches.len(), 2);
+    let keys: Vec<String> = view
+        .batches
+        .iter()
+        .flat_map(|b| &b.stacks)
+        .filter(|s| s.files[0].name == "dup.png")
+        .map(|s| s.key.clone())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+    assert!(f.lib.plan_purge_stacks(&purge_all(true), &[]).is_err());
+    assert!(f
+        .lib
+        .plan_purge_stacks(&purge_all(true), &["unknown".into()])
+        .unwrap()
+        .items
+        .is_empty());
+    let one_batch = PurgeRequest {
+        op_ids: vec![op1.id],
+        ..Default::default()
+    };
+    assert_eq!(f.lib.plan_purge_stacks(&one_batch, &keys).unwrap().items.len(), 1);
+    let across = PurgeRequest {
+        op_ids: vec![op1.id, op2.id],
+        ..Default::default()
+    };
+    let plan = f.lib.plan_purge_stacks(&across, &keys).unwrap();
+    assert_eq!(plan.items.len(), 2);
+    assert!(plan.items.iter().all(|i| i.src.ends_with("dup.png")));
+    assert_eq!(f.lib.execute_op_confirmed(plan.id, true).unwrap().status, "done");
+    let left = f.lib.quarantine().unwrap();
+    assert_eq!(left.files, 1);
+    assert_eq!(left.batches[0].stacks[0].files[0].name, "other.png");
+    assert!(f.media.join("a/dup.png").is_file());
+}
+
+#[test]
+fn unknown_files_are_separate_and_selectable_without_numeric_batch_ids() {
+    let f = setup();
+    let dir = f.media.join(".alight-quarantine/imported");
+    png(&dir.join("a/same.png"), [1, 2, 3]);
+    png(&dir.join("b/same.png"), [1, 2, 3]);
+    let view = f.lib.quarantine().unwrap();
+    let stacks = &view.batches[0].stacks;
+    assert_eq!(stacks.len(), 2);
+    assert_ne!(stacks[0].key, stacks[1].key);
+    let keys = std::slice::from_ref(&stacks[0].key);
+    let safe = f.lib.plan_purge_stacks(&PurgeRequest::default(), keys).unwrap();
+    assert!(safe.items.is_empty());
+    assert_eq!(safe.problems.len(), 1);
+    let plan = f.lib.plan_purge_stacks(&purge_all(true), keys).unwrap();
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(plan.items[0].src, stacks[0].files[0].path);
+    assert!(plan.items[0].error.is_some());
+    f.lib.execute_op_confirmed(plan.id, true).unwrap();
+    assert!(Path::new(&stacks[1].files[0].path).is_file());
+}
+
+#[test]
+fn purge_only_cleans_its_own_manifests_in_affected_batches() {
+    let f = setup();
+    let b = file_id(&f.lib, "b/dup.png");
+    let op = f.lib.plan_quarantine(&[b], true, None).unwrap();
+    f.lib.execute_op(op.id).unwrap();
+    let root = f.media.join(".alight-quarantine");
+    let replaced = root.join(op.id.to_string()).join("manifest.json");
+    let foreign = root.join("imported").join("manifest.json");
+    std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    std::fs::write(&foreign, b"external data").unwrap();
+    let other_op = format!(r#"{{"app":"Alight","operation":{}}}"#, op.id + 100);
+    std::fs::write(&replaced, &other_op).unwrap();
+
+    // A second, valid Alight batch with only its own manifest remaining.
+    let idle = f
+        .lib
+        .plan_quarantine(&[file_id(&f.lib, "a/solo.png")], false, None)
+        .unwrap();
+    f.lib.execute_op(idle.id).unwrap();
+    f.lib.undo_op(idle.id).unwrap();
+    let unrelated = root.join(idle.id.to_string()).join("manifest.json");
+    let before = std::fs::read(&unrelated).unwrap();
+
+    let req = PurgeRequest {
+        op_ids: vec![op.id],
+        ..Default::default()
+    };
+    let plan = f.lib.plan_purge(&req).unwrap();
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(f.lib.execute_op_confirmed(plan.id, true).unwrap().status, "done");
+    assert_eq!(std::fs::read_to_string(replaced).unwrap(), other_op);
+    assert_eq!(std::fs::read(foreign).unwrap(), b"external data");
+    assert_eq!(std::fs::read(unrelated).unwrap(), before);
 }
 
 #[test]
@@ -424,23 +806,8 @@ fn purge_skips_files_changed_after_planning_and_only_named_batches() {
 
 #[test]
 fn purge_after_cross_drive_move_frees_the_original() {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
-        return;
-    };
-    let t = tempfile::tempdir().unwrap();
-    if std::fs::metadata(other.path()).unwrap().dev() == std::fs::metadata(t.path()).unwrap().dev() {
-        return; // no second filesystem available
-    }
-    let a = t.path().join("a");
-    let b = other.path().join("b");
-    png(&a.join("trip/p.png"), [1, 2, 3]);
-    std::fs::create_dir_all(b.join("sorted")).unwrap();
-    let lib = Library::open(&t.path().join("lib")).unwrap();
-    lib.add_root(&a).unwrap();
-    lib.add_root(&b).unwrap();
-    run(&lib);
-    let asset = asset_of(&lib, file_id(&lib, "trip/p.png"));
+    let CrossDrive { a, b, lib, .. } = &cross_drive(false);
+    let asset = asset_of(lib, file_id(lib, "trip/p.png"));
     let mv = lib.plan_move(&[asset], &b.join("sorted"), None).unwrap();
     lib.execute_op(mv.id).unwrap();
     let aside = a.join(format!(".alight-quarantine/{}/trip/p.png", mv.id));
@@ -456,6 +823,118 @@ fn purge_after_cross_drive_move_frees_the_original() {
     let after = lib.op_view(mv.id).unwrap();
     assert_eq!(after.status, "purged");
     assert!(!after.undoable);
+}
+
+#[test]
+fn unrelated_partial_copy_survives_both_collision_and_recovery() {
+    let CrossDrive { a, b, lib, .. } = &cross_drive(false);
+    let tmp = b.join("sorted/p.png.alight-partial");
+    std::fs::write(&tmp, b"not ours").unwrap();
+    let err = alight_core::fsops::copy_verified(&a.join("trip/p.png"), &tmp).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"not ours");
+
+    let asset = asset_of(lib, file_id(lib, "trip/p.png"));
+    let mv = lib.plan_move(&[asset], &b.join("sorted"), None).unwrap();
+    let c = lib.conn().unwrap();
+    c.execute("UPDATE operation SET status='running' WHERE id=?1", [mv.id])
+        .unwrap();
+    c.execute(
+        "UPDATE operation_item SET status='in_progress' WHERE operation_id=?1",
+        [mv.id],
+    )
+    .unwrap();
+    assert_eq!(lib.recover_ops().unwrap(), vec![mv.id]);
+    assert_eq!(lib.op_view(mv.id).unwrap().items[0].status, "done");
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"not ours");
+    assert!(b.join("sorted/p.png").is_file());
+}
+
+fn change_one_byte(file: &Path) {
+    let mut bytes = std::fs::read(file).unwrap();
+    bytes[16] ^= 1;
+    std::fs::write(file, bytes).unwrap();
+}
+
+#[test]
+fn cross_drive_purge_checks_both_files_against_the_journal() {
+    let CrossDrive { a, b, lib, .. } = &cross_drive(false);
+    let asset = asset_of(lib, file_id(lib, "trip/p.png"));
+    let mv = lib.plan_move(&[asset], &b.join("sorted"), None).unwrap();
+    lib.execute_op(mv.id).unwrap();
+    let original = a.join(format!(".alight-quarantine/{}/trip/p.png", mv.id));
+    let copy = b.join("sorted/p.png");
+    let plan = lib.plan_purge(&purge_all(false)).unwrap();
+    assert_eq!(plan.items.len(), 1);
+    change_one_byte(&copy);
+    assert!(lib.plan_purge(&purge_all(false)).unwrap().items.is_empty());
+    let done = lib.execute_op_confirmed(plan.id, true).unwrap();
+    assert_eq!(done.items[0].status, "skipped");
+    assert!(original.is_file());
+
+    // The two files now match each other again, but not the journal.
+    change_one_byte(&original);
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&original).unwrap());
+    assert!(lib.plan_purge(&purge_all(false)).unwrap().items.is_empty());
+    change_one_byte(&copy);
+    assert!(lib.plan_purge(&purge_all(false)).unwrap().items.is_empty());
+    change_one_byte(&original);
+    assert_eq!(lib.plan_purge(&purge_all(false)).unwrap().items.len(), 1);
+
+    let c = lib.conn().unwrap();
+    c.execute("UPDATE operation_item SET hash=NULL WHERE operation_id=?1", [mv.id])
+        .unwrap();
+    assert!(lib.plan_purge(&purge_all(false)).unwrap().items.is_empty());
+    assert!(lib.plan_purge(&purge_all(true)).unwrap().items[0].error.is_some());
+}
+
+#[test]
+fn cross_drive_undo_leaves_an_edited_copy_in_place_until_retry() {
+    let CrossDrive { a, b, lib, .. } = &cross_drive(false);
+    let asset = asset_of(lib, file_id(lib, "trip/p.png"));
+    let mv = lib.plan_move(&[asset], &b.join("sorted"), None).unwrap();
+    lib.execute_op(mv.id).unwrap();
+    let copy = b.join("sorted/p.png");
+    let original = a.join("trip/p.png");
+    change_one_byte(&copy);
+    let skipped = lib.undo_op(mv.id).unwrap();
+    assert_eq!(skipped.status, "partial");
+    assert_eq!(skipped.items[0].status, "skipped");
+    assert!(lib.op_view(mv.id).unwrap().undoable);
+    assert!(copy.is_file());
+    assert!(!original.exists());
+    change_one_byte(&copy);
+    assert_eq!(lib.undo_op(mv.id).unwrap().status, "done");
+    assert!(original.is_file());
+    assert!(!copy.exists());
+}
+
+#[test]
+fn purge_after_cross_drive_undo_can_use_a_legacy_copy_hash() {
+    let CrossDrive { a, b, lib, .. } = &cross_drive(false);
+    let asset = asset_of(lib, file_id(lib, "trip/p.png"));
+    let mv = lib.plan_move(&[asset], &b.join("sorted"), None).unwrap();
+    lib.execute_op(mv.id).unwrap();
+    let undo = lib.undo_op(mv.id).unwrap();
+    let original = a.join("trip/p.png");
+    let leftover = b.join(format!(".alight-quarantine/{}/sorted/p.png", undo.id));
+    assert!(leftover.is_file());
+    let c = lib.conn().unwrap();
+    c.execute("UPDATE operation_item SET hash=NULL WHERE operation_id=?1", [undo.id])
+        .unwrap();
+    let plan = lib.plan_purge(&purge_all(false)).unwrap();
+    assert_eq!(plan.items.len(), 1);
+    change_one_byte(&original);
+    assert_eq!(
+        lib.execute_op_confirmed(plan.id, true).unwrap().items[0].status,
+        "skipped"
+    );
+    assert!(leftover.is_file());
+    change_one_byte(&original);
+    let fresh = lib.plan_purge(&purge_all(false)).unwrap();
+    assert_eq!(lib.execute_op_confirmed(fresh.id, true).unwrap().status, "done");
+    assert!(original.is_file());
+    assert!(!leftover.exists());
 }
 
 #[test]

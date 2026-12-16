@@ -2,12 +2,13 @@
   import { onMount, tick, untrack } from 'svelte';
   import { page } from '$app/state';
   import 'maplibre-gl/dist/maplibre-gl.css';
-  import { api, mapApi, tileUrl, thumbUrl, type MapConfig, type TimelineAsset } from '$lib/api';
-  import { wgsToGcj } from '$lib/geo';
+  import type { Marker } from 'maplibre-gl';
+  import { api, ApiError, mapApi, tileUrl, thumbUrl, type MapConfig, type MapPoint, type MapBounds, type TimelineAsset } from '$lib/api';
+  import { gcjToWgs, wgsToGcj } from '$lib/geo';
   import { filter, filterQuery } from '$lib/filter.svelte';
   import { openViewer } from '$lib/viewer-state.svelte';
   import { live } from '$lib/live.svelte';
-  import { ui } from '$lib/ui.svelte';
+  import { ui, toast } from '$lib/ui.svelte';
   import { Selection } from '$lib/selection.svelte';
   import Gallery from '$lib/Gallery.svelte';
   import SelectionBar from '$lib/SelectionBar.svelte';
@@ -39,13 +40,22 @@
   let mapReady = $state(false);
   let fitted = false;
   let bounds: any = null;
-  /** Every located photo as [id, lat, lon], in the coordinates of the current map source. */
-  let pts: [number, number, number][] = [];
+  let stopped = false;
+  // Large libraries get viewport clusters. Small libraries cluster locally in MapLibre.
+  let pts: MapPoint[] | null = [];
+  const positions = new Map<number, [number, number]>();
+  const atLocation = new Map<number, number[]>();
+  let pointRequest: AbortController | undefined;
+  let viewportRequest: AbortController | undefined;
+  let panelGeneration = 0;
+  let pointError = $state('');
   let ptsReady = false;
 
   // ---- base map: tiles come through the server (its cache, its proxy setting) ----
   let cfg = $state<MapConfig | null>(null);
   let tileVer = 0;
+  let configGeneration = 0;
+  let resyncing = false;
   /** Tiles that failed since the last one that loaded. */
   let errStreak = $state(0);
   let failWhy = $state('');
@@ -65,10 +75,12 @@
     untrack(() => {
       if (failWhy || checking) return;
       const offline = cfg!.source.startsWith('offline:');
+      const generation = configGeneration;
       checking = true;
       mapApi
         .test()
         .then((t) => {
+          if (stopped || generation !== configGeneration) return;
           if (!t.ok) failWhy = t.error ?? '';
           else if (offline) failWhy = NO_COVERAGE;
           else if (!autoRetried) {
@@ -89,9 +101,9 @@
     return {
       type: 'raster',
       // The source id is part of the URL, so the browser never shows one source's cached tiles for another.
-      tiles: [`${location.origin}${tileUrl}?s=${encodeURIComponent(cfg.source)}&v=${tileVer}`],
+      tiles: [`${location.origin}${tileUrl}?s=${encodeURIComponent(cfg.source)}&v=${encodeURIComponent(cfg.tile_version ?? tileVer)}`],
       tileSize: 256,
-      maxzoom: cfg.max_zoom || 19,
+      maxzoom: cfg.max_zoom ?? 19,
       attribution: esc(cfg.attribution ?? '')
     };
   }
@@ -105,15 +117,34 @@
     map.addSource('base', baseSource());
     map.addLayer({ id: 'base', type: 'raster', source: 'base' }, map.getLayer('hit') ? 'hit' : undefined);
   }
-  async function loadConfig() {
-    cfg = await mapApi.config().catch(() => null);
-  }
   /** The settings sheet saved something: new source, proxy or cleared cache. */
-  async function reloadBase(byUser: boolean) {
+  async function reloadBase(byUser: boolean, onlyIfChanged = false) {
     if (byUser) autoRetried = false;
-    await loadConfig();
+    const current = ++configGeneration;
+    const next = await mapApi.config(true).catch(() => null);
+    if (stopped || current !== configGeneration || !next) return;
+    if (onlyIfChanged && next.tile_version === cfg?.tile_version && next.source === cfg?.source) return;
+    const switched = coord !== next.coord;
+    cfg = next;
     tileVer++;
+    if (switched) {
+      clearMarkers();
+      const center = map.getCenter().wrap();
+      const convert = coord === 'gcj02' ? wgsToGcj : gcjToWgs;
+      const [lat, lon] = convert(center.lat, center.lng);
+      map.jumpTo({ center: [lon, lat] });
+      if (pin && place) pin.setLngLat(placePosition(place));
+    }
     applyBase();
+  }
+  async function syncSource() {
+    if (stopped || !mapReady || resyncing || settingsOpen || retrying) return;
+    resyncing = true;
+    try {
+      await reloadBase(false, true);
+    } finally {
+      resyncing = false;
+    }
   }
   const settingsChanged = () => reloadBase(true);
   async function retryTiles() {
@@ -123,70 +154,163 @@
   }
 
   // GCJ-02 sources (AMap and the like) need the shifted coordinates; the server converts them.
-  const query = $derived(filterQuery({ ...filter.f, dir: undefined }, coord === 'gcj02' ? { coord: 'gcj02' } : {}));
+  const filters = $derived(filterQuery({ ...filter.f, dir: undefined }));
+  const query = $derived(coord === 'gcj02' ? `coord=gcj02&${filters}` : filters);
 
+  let activeQuery = '';
+  let activeFilters = '';
   async function loadPoints(q: string) {
+    pointRequest?.abort();
+    viewportRequest?.abort();
+    const request = new AbortController();
+    pointRequest = request;
     loadingPts = true;
-    pts = await api.mapPoints(q);
-    ptsReady = true;
-    count = pts.length;
-    const data = {
-      type: 'FeatureCollection',
-      features: pts.map(([id, lat, lon]) => ({ type: 'Feature', properties: { id }, geometry: { type: 'Point', coordinates: [lon, lat] } }))
-    };
-    const src = map.getSource('assets');
-    if (src) src.setData(data);
-    else
-      map.addSource('assets', {
-        type: 'geojson',
-        data,
-        cluster: true,
-        clusterRadius: 70,
-        clusterMaxZoom: 17,
-        clusterProperties: { cover: ['max', ['get', 'id']] }
-      });
-    if (!map.getLayer('hit')) {
-      // Invisible layer so the source is tiled and queryable; the visible markers are HTML.
-      map.addLayer({ id: 'hit', type: 'circle', source: 'assets', paint: { 'circle-radius': 0, 'circle-opacity': 0 } });
-    }
-    if (pts.length) {
-      bounds = new maplibregl.LngLatBounds();
-      pts.forEach(([, lat, lon]) => bounds.extend([lon, lat]));
-      if (!fitted && !place) {
+    ptsReady = false;
+    pointError = '';
+    if (activeQuery !== q) clearMarkers();
+    if (activeFilters !== filters && panel) closePanel();
+    activeFilters = filters;
+    activeQuery = q;
+    try {
+      const result = await api.mapOverview(q, request.signal);
+      if (request.signal.aborted) return;
+      // Older servers returned the entire array, without a summary.
+      pts = Array.isArray(result) ? result : result.points;
+      count = Array.isArray(result) ? result.length : result.count;
+      bounds = Array.isArray(result) || !result.bounds ? null : new maplibregl.LngLatBounds(result.bounds);
+      positions.clear();
+      atLocation.clear();
+      // Cluster IDs are local to a single source. Replace it as a unit when the
+      // library or filters change, including the matching click handlers.
+      if (map.getLayer('hit')) map.removeLayer('hit');
+      if (map.getSource('assets')) map.removeSource('assets');
+      clearMarkers();
+      if (pts?.length) {
+        if (!bounds) bounds = new maplibregl.LngLatBounds();
+        // Co-located photos must stay together even above clusterMaxZoom.
+        const locations = new Map<string, number[]>();
+        for (const [id, lat, lon] of pts) {
+          const coordinates: [number, number] = [lon, lat];
+          positions.set(id, coordinates);
+          if (Array.isArray(result)) bounds.extend(coordinates);
+          const key = `${lon},${lat}`;
+          const ids = locations.get(key);
+          if (ids) ids.push(id);
+          else locations.set(key, [id]);
+        }
+        const features = [...locations.values()].map((ids) => {
+          const id = ids[ids.length - 1];
+          atLocation.set(id, ids);
+          return { type: 'Feature', properties: { id, photos: ids.length }, geometry: { type: 'Point', coordinates: positions.get(id) } };
+        });
+        map.addSource('assets', {
+          type: 'geojson', data: { type: 'FeatureCollection', features }, cluster: true,
+          clusterRadius: 70, clusterMaxZoom: 17,
+          clusterProperties: { cover: ['max', ['get', 'id']], photos: ['+', ['get', 'photos']] }
+        });
+        map.addLayer({ id: 'hit', type: 'circle', source: 'assets', paint: { 'circle-radius': 0, 'circle-opacity': 0 } });
+      }
+      if (bounds && !fitted && !place) {
         fitted = true;
         fitAll(false);
       }
+      if (wanted) showAround();
+      else if (panel && !panel.loading) showIds(items.map((a) => a.id), undefined, 0, true);
+      if (pin && place) pin.setLngLat(positions.get(place.focus ?? -1) ?? placePosition(place));
+      ptsReady = true;
+      updateMarkers();
+    } catch (e) {
+      if (!request.signal.aborted) pointError = String(e);
+    } finally {
+      if (!request.signal.aborted) loadingPts = false;
     }
-    loadingPts = false;
-    setTimeout(updateMarkers, 50);
-    if (wanted) showAround();
   }
   function fitAll(anim = true) {
-    if (bounds) map.fitBounds(bounds, { padding: ui.compact ? 40 : 80, maxZoom: 12, duration: anim ? 600 : 0 });
+    if (!bounds || !el.clientWidth || !el.clientHeight) return;
+    // Refresh MapLibre's viewport before computing the camera after a layout
+    // change. fitBounds adds its margin to any persistent panel insets.
+    map.resize();
+    const { left, right, top, bottom } = map.getPadding();
+    const width = el.clientWidth - left - right;
+    const height = el.clientHeight - top - bottom;
+    const padding = Math.max(0, Math.floor(Math.min(ui.compact ? 40 : 80, width / 4, height / 4)));
+    map.fitBounds(bounds, { padding, maxZoom: 12, duration: anim ? 600 : 0 });
   }
 
-  // HTML photo markers for whatever clusters / points are on screen.
-  const markers = new Map<string, any>();
+  type PhotoMarker = { key: string; cover: number; count: number; position: [number, number]; cluster?: number | string };
+  const markers = new Map<string, Marker>();
+  function clearMarkers() {
+    markers.forEach((m) => m.remove());
+    markers.clear();
+  }
+  function viewport(): MapBounds {
+    const b = map.getBounds();
+    return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+  }
+  async function loadViewport() {
+    viewportRequest?.abort();
+    const request = new AbortController();
+    viewportRequest = request;
+    try {
+      const cells = await api.mapClusters(activeQuery, viewport(), Math.max(0, Math.floor(map.getZoom())), request.signal);
+      if (request.signal.aborted) return;
+      pointError = '';
+      renderMarkers(cells.map(({ cell, cover, count, lon, lat }) => ({
+        key: count === 1 ? `p${cover}` : `g${cell}`, cover, count, position: [lon, lat], cluster: count > 1 ? cell : undefined
+      })));
+    } catch (e) {
+      if (!request.signal.aborted) pointError = String(e);
+    }
+  }
   function updateMarkers() {
-    if (!map?.getSource('assets')) return;
-    const seen = new Set<string>();
+    if (stopped || !ptsReady) return;
+    if (pts === null) return void loadViewport();
+    if (!map.getSource('assets') || !map.isSourceLoaded('assets')) return;
+    const visible = new Map<string, PhotoMarker>();
     for (const f of map.querySourceFeatures('assets')) {
       const p = f.properties;
       const key = p.cluster ? `c${p.cluster_id}` : `p${p.id}`;
-      if (seen.has(key)) continue;
+      if (visible.has(key)) continue;
+      // Tile geometry is quantized. Pin single photos to their exact source
+      // coordinates so the anchor stays fixed as individual tiles are replaced.
+      const position = p.cluster ? f.geometry.coordinates : positions.get(p.id);
+      if (position) visible.set(key, { key, position, cover: p.cluster ? p.cover : p.id, count: p.photos, cluster: p.cluster_id });
+    }
+    renderMarkers(visible.values());
+  }
+  function renderMarkers(photos: Iterable<PhotoMarker>) {
+    const seen = new Set<string>();
+    for (const { key, position, cover, count: n, cluster } of photos) {
       seen.add(key);
-      if (markers.has(key)) continue;
-      const cover = p.cluster ? p.cover : p.id;
-      const n = p.cluster ? p.point_count : 1;
+      const existing = markers.get(key);
+      if (existing) {
+        existing.setLngLat(position);
+        continue;
+      }
       const node = document.createElement('button');
       node.className = 'pmark' + (n > 1 ? ' multi' : '');
-      node.innerHTML = `<img src="${thumbUrl(cover)}" data-id="${cover}" alt="" loading="lazy">` + (n > 1 ? `<span>${p.point_count_abbreviated}</span>` : '');
+      node.setAttribute('aria-label', `查看此处的 ${n} 项素材`);
+      const image = new Image();
+      image.alt = '';
+      image.loading = 'lazy';
+      image.src = thumbUrl(cover);
+      image.dataset.id = String(cover);
+      node.append(image);
+      if (n > 1) {
+        const badge = document.createElement('span');
+        badge.textContent = n >= 10000 ? `${Math.floor(n / 1000) / 10}万` : String(n);
+        node.append(badge);
+      }
       node.onclick = (e) => {
         e.stopPropagation();
-        if (p.cluster) openCluster(p.cluster_id, n);
-        else showIds([p.id]);
+        if (cluster === undefined) showIds(atLocation.get(cover) ?? [cover]);
+        else if (typeof cluster === 'string') showIds(api.mapIds(activeQuery, cluster), undefined, n);
+        else {
+          const leaves = map.getSource('assets').getClusterLeaves(cluster, n, 0);
+          showIds(leaves.then((list: any[]) => list.flatMap((item) => atLocation.get(item.properties.id) ?? [])), undefined, n);
+        }
       };
-      const m = new maplibregl.Marker({ element: node }).setLngLat(f.geometry.coordinates).addTo(map);
+      const m = new maplibregl.Marker({ element: node, subpixelPositioning: true }).setLngLat(position).addTo(map);
       markers.set(key, m);
     }
     for (const [key, m] of markers) {
@@ -208,41 +332,63 @@
     }
   });
 
-  async function openCluster(clusterId: number, n: number) {
-    panel = { total: n, loading: true };
-    const leaves = await map.getSource('assets').getClusterLeaves(clusterId, Infinity, 0);
-    await showIds(leaves.map((l: any) => l.properties.id));
-  }
   /** Ids of the photos inside the part of the map that is not covered by the panel. */
   function idsInView() {
-    const b = map.getBounds();
-    return pts.filter(([, lat, lon]) => b.contains([lon, lat])).map((p) => p[0]);
+    if (pts === null) return api.mapIds(activeQuery, viewport());
+    const [west, south, east, north] = viewport();
+    const width = east < west ? east - west + 360 : east - west;
+    return pts.filter(([, lat, lon]) => {
+      const offset = ((lon - west) % 360 + 360) % 360;
+      return south <= lat && lat <= north && offset <= width;
+    }).map((p) => p[0]);
   }
   // Photos in the current view, as a timeline.
   const showVisible = () => showIds(idsInView());
 
-  async function showIds(ids: number[], focus?: number) {
-    panel = { total: ids.length, loading: true };
-    sheetFull = false;
-    selection.clear();
+  async function showIds(source: number[] | Promise<number[]>, focus?: number, total = 0, refresh = false) {
+    const generation = ++panelGeneration;
+    if (!refresh) {
+      panel = { total: Array.isArray(source) ? source.length : total, loading: true };
+      items = [];
+      sheetFull = false;
+      selection.clear();
+    }
     try {
-      const list = await api.brief(ids);
-      list.sort((x, y) => (y.taken ?? '').localeCompare(x.taken ?? ''));
+      const ids = await source;
+      if (generation !== panelGeneration) return;
+      if (focus !== undefined && !ids.includes(focus)) ids.unshift(focus);
+      const list: TimelineAsset[] = [];
+      for (let start = 0; start < ids.length; start += 20000) {
+        list.push(...await api.brief(ids.slice(start, start + 20000), activeFilters));
+        if (generation !== panelGeneration) return;
+      }
+      list.sort((x, y) => (y.taken ?? '').localeCompare(x.taken ?? '') || y.id - x.id);
       items = list;
-    } finally {
-      if (panel) panel = { total: ids.length, loading: false };
+      if (refresh) selection.retain(list.map((a) => a.id));
+      panel = { total: list.length, loading: false };
+    } catch (e) {
+      if (generation === panelGeneration) {
+        closePanel();
+        toast(String(e), 'error');
+      }
+      return;
     }
     if (focus !== undefined) {
       await tick();
-      gallery?.reveal({ id: focus });
+      if (generation === panelGeneration) gallery?.reveal({ id: focus });
     }
   }
   function closePanel() {
+    panelGeneration++;
     panel = null;
     items = [];
     selection.clear();
     pin?.remove();
     pin = null;
+    if (map) {
+      const center = map.unproject([el.clientWidth / 2, el.clientHeight / 2]);
+      map.jumpTo({ center, padding: { top: 0, bottom: 0, left: 0, right: 0 } });
+    }
   }
 
   // ---- "show this place" from a photo's details: /map?lat=..&lon=..&focus=<asset id> ----
@@ -250,11 +396,15 @@
     const sp = page.url.searchParams;
     const lat = Number(sp.get('lat'));
     const lon = Number(sp.get('lon'));
-    if (!sp.get('lat') || !sp.get('lon') || !isFinite(lat) || !isFinite(lon)) return null;
+    if (!sp.get('lat') || !sp.get('lon') || !isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
     return { lat, lon, focus: Number(sp.get('focus')) || undefined };
   });
   let wanted: { lat: number; lon: number; focus?: number } | null = null;
-  let pin: any = null;
+  let pin: Marker | null = null;
+  function placePosition(p: { lat: number; lon: number }): [number, number] {
+    const [lat, lon] = coord === 'gcj02' ? wgsToGcj(p.lat, p.lon) : [p.lat, p.lon];
+    return [lon, lat];
+  }
   /** Room the side panel (desktop) or bottom sheet (phone) takes, so the place is centred in what stays visible. */
   function panelPadding() {
     return ui.compact ? { bottom: Math.round(el.clientHeight * 0.46) } : { right: Math.min(460, el.clientWidth * 0.45) + 12 };
@@ -264,27 +414,23 @@
     if (!p || !mapReady) return;
     untrack(() => {
       wanted = p;
-      map.jumpTo({ center: [p.lon, p.lat], zoom: 14, padding: panelPadding() });
+      map.jumpTo({ center: placePosition(p), zoom: 14, padding: panelPadding() });
       if (ptsReady) showAround();
     });
   });
   /** Open the panel with the photos around the wanted place, and mark the photo we came from. */
-  async function showAround() {
+  function showAround() {
     const w = wanted;
     if (!w) return;
     wanted = null;
     // The photo's own point is already in the map's coordinates (they differ from GPS on GCJ-02 maps).
-    const own = w.focus !== undefined ? pts.find((p) => p[0] === w.focus) : undefined;
-    const [lat, lon] = own ? [own[1], own[2]] : coord === 'gcj02' ? wgsToGcj(w.lat, w.lon) : [w.lat, w.lon];
-    const c: [number, number] = [lon, lat];
+    const c = positions.get(w.focus ?? -1) ?? placePosition(w);
     map.jumpTo({ center: c, zoom: 14, padding: panelPadding() });
     pin?.remove();
     const dot = document.createElement('div');
     dot.className = 'here';
-    pin = new maplibregl.Marker({ element: dot }).setLngLat(c).addTo(map);
-    const ids = idsInView();
-    if (w.focus !== undefined && !ids.includes(w.focus)) ids.unshift(w.focus);
-    await showIds(ids, w.focus);
+    pin = new maplibregl.Marker({ element: dot, subpixelPositioning: true }).setLngLat(c).addTo(map);
+    showIds(idsInView(), w.focus);
   }
 
   const span = $derived.by(() => {
@@ -297,16 +443,19 @@
   const sections = $derived<Section[]>(items.length ? [{ key: 'all', count: items.length, items }] : []);
 
   onMount(() => {
-    let dead = false;
     (async () => {
-      maplibregl = (await import('maplibre-gl')).default;
-      await loadConfig();
-      if (dead) return;
+      const [gl, config] = await Promise.all([import('maplibre-gl'), mapApi.config(true).catch((e) => {
+        if (e instanceof ApiError && (e.status === 404 || e.status === 405)) return null;
+        throw e;
+      })]);
+      if (stopped) return;
+      maplibregl = gl.default;
+      cfg = config;
       const p = untrack(() => place);
       map = new maplibregl.Map({
         container: el,
         style: { version: 8, sources: { base: baseSource() }, layers: [{ id: 'base', type: 'raster', source: 'base' }] },
-        center: p ? [p.lon, p.lat] : [110, 30],
+        center: p ? placePosition(p) : [110, 30],
         zoom: p ? 14 : 2,
         attributionControl: { compact: true },
         dragRotate: false,
@@ -316,6 +465,7 @@
       // Photo markers do not depend on the base map: do not wait for its tiles (they may never arrive).
       map.once('style.load', () => (mapReady = true));
       map.on('load', () => (mapReady = true));
+      map.on('movestart', () => viewportRequest?.abort());
       map.on('moveend', updateMarkers);
       map.on('sourcedata', (e: any) => {
         if (e.sourceId === 'assets' && e.isSourceLoaded) updateMarkers();
@@ -323,12 +473,22 @@
       });
       // Tiles that fail to load: after a few in a row the page says why and offers the map settings.
       map.on('error', (e: any) => {
-        if (e?.sourceId === 'base') errStreak++;
+        if (e?.sourceId !== 'base') return;
+        if (e.error?.status === 409) syncSource();
+        else errStreak++;
       });
-    })();
+      window.addEventListener('focus', syncSource);
+    })().catch((e) => {
+      loadingPts = false;
+      pointError = String(e);
+    });
     return () => {
-      dead = true;
-      markers.forEach((m) => m.remove());
+      stopped = true;
+      panelGeneration++;
+      pointRequest?.abort();
+      viewportRequest?.abort();
+      window.removeEventListener('focus', syncSource);
+      clearMarkers();
       pin?.remove();
       map?.remove();
     };
@@ -337,7 +497,7 @@
   $effect(() => {
     const q = query;
     live.tick; // new GPS points arrive while a scan is reading EXIF
-    if (mapReady) loadPoints(q).catch(() => (loadingPts = false));
+    if (mapReady) untrack(() => loadPoints(q));
   });
 
   // Bottom-sheet drag (phone).
@@ -365,7 +525,9 @@
   <div class="overlay">
     <ActiveFilters albumName={undefined} />
     <div class="info glass">
-      {#if loadingPts}<LoaderCircle size={14} class="spin" /> 正在加载…{:else}{count.toLocaleString()} 项有位置信息{/if}
+      {#if loadingPts}<LoaderCircle size={14} class="spin" /> 正在加载…
+      {:else if pointError}<span class="bad">{pointError}</span><button class="link" onclick={() => mapReady ? loadPoints(query) : location.reload()}>重试</button>
+      {:else}{count.toLocaleString()} 项有位置信息{/if}
     </div>
     {#if tilesFailing && !failHidden}
       <div class="fail glass" role="status">
@@ -389,7 +551,7 @@
     <button class="glass" onclick={() => map?.zoomOut()} title="缩小"><Minus size={18} /></button>
     <button class="glass" onclick={() => fitAll()} title="显示全部"><Scan size={17} /></button>
     <button class="glass" onclick={() => (settingsOpen = true)} title="地图源、代理与离线地图"><Layers size={17} /></button>
-    <button class="glass wide" onclick={showVisible} disabled={!mapReady}>看这片区域的照片</button>
+    <button class="glass wide" onclick={showVisible} disabled={!mapReady || loadingPts || !!pointError}>看这片区域的照片</button>
   </div>
 
   {#if panel}
@@ -425,7 +587,7 @@
   {/if}
 </div>
 
-<SelectionBar {selection} all={items.map((a) => a.id)} onchanged={() => showIds(items.map((a) => a.id))} />
+<SelectionBar {selection} all={items.map((a) => a.id)} />
 
 {#if settingsOpen}
   <Sheet title="地图设置" onclose={() => (settingsOpen = false)} width={620}>
@@ -464,13 +626,13 @@
   @keyframes slide-up { from { transform: translateY(100%); } to { transform: none; } }
 
   :global(.pmark) { width: 48px; height: 48px; padding: 0; border-radius: 12px; border: 2.5px solid #fff; overflow: visible;
-    background: #333; box-shadow: 0 4px 14px rgba(0,0,0,.45); cursor: pointer; position: relative; transition: transform .15s; }
+    background: #333; box-shadow: 0 4px 14px rgba(0,0,0,.45); cursor: pointer; position: absolute; top: 0; left: 0; transition: none; }
   :global(.pmark img) { width: 100%; height: 100%; object-fit: cover; border-radius: 9px; display: block; }
   :global(.pmark.multi) { width: 58px; height: 58px; }
   :global(.pmark.multi::after) { content: ''; position: absolute; inset: 4px -5px -5px 4px; border-radius: 12px; background: rgba(255,255,255,.55); z-index: -1; }
   :global(.pmark span) { position: absolute; top: -9px; right: -9px; background: var(--accent); color: var(--accent-text); font-size: 11px;
     min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; font-weight: 700; display: grid; place-items: center; box-shadow: 0 2px 6px rgba(0,0,0,.3); }
-  :global(.pmark:hover) { transform: scale(1.08); z-index: 5; }
+  :global(.pmark:hover) { z-index: 5; box-shadow: 0 0 0 3px var(--accent), 0 4px 14px rgba(0,0,0,.45); }
   /* Where the photo we came from was taken. */
   :global(.here) { width: 18px; height: 18px; border-radius: 50%; background: var(--accent); border: 3px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,.5);
     pointer-events: none; z-index: 6; }

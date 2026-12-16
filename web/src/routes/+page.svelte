@@ -1,7 +1,7 @@
 <script lang="ts" module>
   import type { Section } from '$lib/gallery-layout';
   // Survives navigation: coming back from the map or folders lands where you left off.
-  const cache: { query: string | null; sections: Section[]; scrollTop: number } = { query: null, sections: [], scrollTop: 0 };
+  let cache: { query: string; version: number; sections: Section[]; scrollTop: number } | null = null;
 </script>
 
 <script lang="ts">
@@ -24,9 +24,12 @@
   import SearchX from '@lucide/svelte/icons/search-x';
 
   const query = $derived(filterQuery({ ...filter.f, dir: undefined }));
-  let sections = $state.raw<Section[]>(cache.query !== null ? cache.sections : []);
-  let scrollTop = $state(cache.query !== null ? cache.scrollTop : 0);
-  let ready = $state(cache.query !== null);
+  const restored = untrack(() => (cache?.query === query ? cache : null));
+  let currentQuery = restored?.query;
+  let syncedVersion = restored?.version;
+  let sections = $state.raw<Section[]>(restored?.sections ?? []);
+  let scrollTop = $state(restored?.scrollTop ?? 0);
+  let ready = $state(!!restored);
   let error = $state('');
   const selection = new Selection();
   let bar: SelectionBar | undefined = $state();
@@ -40,38 +43,77 @@
     const [y, m] = ym.split('-');
     return `${y} 年 ${Number(m)} 月`;
   }
-  const toSections = (ms: Month[], keep: Section[] = []) => {
-    const old = new Map(keep.map((s) => [s.key, s]));
-    return ms.map((m) => {
-      const o = old.get(m.month);
-      return { key: m.month, title: monthTitle(m.month), subtitle: `${m.count.toLocaleString()} 项`, count: m.count, items: o && o.count === m.count ? o.items : null };
-    });
-  };
+  function monthSection({ month, count }: Month, items: Section['items'] = null): Section {
+    return { key: month, title: monthTitle(month), subtitle: `${count.toLocaleString()} 项`, count, items };
+  }
+  async function loadMonth(month: string, q: string) {
+    const items = await api.month(month, q);
+    return monthSection({ month, count: items.length }, items);
+  }
 
   let gen = 0;
   const loading = new Map<string, Promise<void>>();
   $effect(() => {
     const q = query;
-    if (cache.query === q && sections.length) return; // restored from cache
+    const version = live.tick;
+    if (q !== currentQuery || version !== syncedVersion) untrack(() => refresh(q, version));
+  });
+
+  async function refresh(q: string, version: number) {
     const my = ++gen;
     loading.clear();
-    untrack(() => selection.clear());
-    api
-      .months(q)
-      .then((m) => {
+    if (selection.loadingRange && q === currentQuery) toast('素材列表正在更新，请稍后重新连续选择');
+    selection.cancelRange();
+    error = '';
+    if (q !== currentQuery) {
+      currentQuery = q;
+      syncedVersion = undefined;
+      selection.clear();
+      menu = null;
+      sheet = null;
+      sections = [];
+      ready = false;
+      scrollTop = 0;
+      if (scroller) scroller.scrollTop = 0;
+    }
+    try {
+      const months = await api.months(q);
+      if (my !== gen) return;
+      // Publish counts, loaded months and the corresponding selection together. A placeholder
+      // alone cannot tell us whether an asset still matches the filter after an edit.
+      const loaded = new Set(sections.filter((s) => s.items).map((s) => s.key));
+      const updates = months.filter((m) => loaded.has(m.month));
+      const refreshed = new Map<string, Section>();
+      for (let i = 0; i < updates.length; i += 4) {
+        const batch = await Promise.all(updates.slice(i, i + 4).map((m) => loadMonth(m.month, q)));
         if (my !== gen) return;
-        sections = toSections(m);
-        cache.query = q;
-        if (scroller) scroller.scrollTop = 0;
-        error = '';
-        ready = true;
-        jumpToDay();
-      })
-      .catch((e) => {
-        error = String(e);
-        ready = true;
-      });
-  });
+        for (const section of batch) refreshed.set(section.key, section);
+      }
+      // A scroll may have loaded another month while the refresh was in flight.
+      for (const s of sections) {
+        if (s.items && !loaded.has(s.key)) refreshed.set(s.key, s);
+      }
+      // Page loads started against the previous snapshot must not write into this one.
+      gen++;
+      loading.clear();
+      sections = months.map((m) => refreshed.get(m.month) ?? monthSection(m));
+      syncedVersion = version;
+      ready = true;
+      selection.retain(allIds);
+      if (!selection.active) {
+        menu = null;
+        sheet = null;
+      }
+      jumpToDay();
+    } catch (e) {
+      if (my !== gen) return;
+      selection.clear();
+      menu = null;
+      sheet = null;
+      syncedVersion = undefined;
+      error = String(e);
+    }
+  }
 
   function need(si: number): Promise<void> {
     const s = sections[si];
@@ -81,12 +123,10 @@
     const my = gen;
     const job: Promise<void> = (async () => {
       try {
-        const items = await api.month(s.key, query);
+        const section = await loadMonth(s.key, query);
         if (my !== gen) return;
         const i = sections.findIndex((x) => x.key === s.key);
-        if (i >= 0) sections = sections.with(i, { ...sections[i], items, count: items.length });
-      } catch {
-        // Leave the placeholder; it is retried when scrolled into view again.
+        if (i >= 0) sections = sections.with(i, section);
       } finally {
         if (my === gen) loading.delete(s.key);
       }
@@ -113,7 +153,8 @@
   });
   async function jumpToDay() {
     const j = jump;
-    if (!j || !ready || !sections.length) return;
+    if (!j || !ready || !sections.length || currentQuery !== query || syncedVersion !== live.tick) return;
+    const my = gen;
     const si = sections.findIndex((s) => s.key === j.day.slice(0, 7));
     if (si < 0) {
       jump = null;
@@ -121,43 +162,27 @@
       return;
     }
     await tick();
+    if (jump !== j || my !== gen) return;
     if (!sections[si].items) {
       gallery?.reveal({ si });
-      await need(si);
+      try {
+        await need(si);
+      } catch (e) {
+        if (my === gen) toast(String(e), 'error');
+        return;
+      }
       await tick();
-      if (jump !== j) return;
+      if (jump !== j || my !== gen) return;
     }
     jump = null;
     if (!gallery?.reveal({ si, day: j.day, id: j.focus })) gallery?.reveal({ si, day: j.day }) || gallery?.reveal({ si });
   }
 
-  // Library changed (scan running, or we edited metadata): refresh counts and loaded months in place.
-  let firstTick = true;
-  $effect(() => {
-    live.tick;
-    if (firstTick) return void (firstTick = false);
-    untrack(() => refresh());
-  });
-  async function refresh(all = false) {
-    const q = query;
-    const my = gen;
-    const m = await api.months(q);
-    if (my !== gen) return;
-    const loaded = sections.filter((s) => s.items).map((s) => s.key);
-    sections = toSections(m, all ? [] : sections);
-    for (const key of loaded) {
-      if (!m.some((x) => x.month === key)) continue;
-      api.month(key, q).then((items) => {
-        if (my !== gen) return;
-        const i = sections.findIndex((x) => x.key === key);
-        if (i >= 0) sections = sections.with(i, { ...sections[i], items, count: items.length });
-      });
-    }
-  }
-
   onDestroy(() => {
-    cache.sections = sections;
-    cache.scrollTop = scrollTop;
+    gen++;
+    if (currentQuery !== undefined && syncedVersion !== undefined) {
+      cache = { query: currentQuery, version: syncedVersion, sections, scrollTop };
+    }
   });
 
   const allIds = $derived(sections.flatMap((s) => (s.items ?? []).map((a) => a.id)));
@@ -177,7 +202,7 @@
     <HardDrive size={40} strokeWidth={1.4} />
     <h2>连接不到后台服务</h2>
     <p class="muted">{error}</p>
-    <button onclick={() => location.reload()}>重试</button>
+    <button onclick={() => refresh(query, live.tick)}>重试</button>
   </div>
 {:else if ready && sections.length === 0}
   <div class="empty">
@@ -223,7 +248,7 @@
   </Gallery>
 {/if}
 
-<SelectionBar bind:this={bar} bind:sheet {selection} all={allIds} onchanged={() => refresh(true)} />
+<SelectionBar bind:this={bar} bind:sheet {selection} all={allIds} />
 {#if menu}
   <AssetMenu
     {menu}

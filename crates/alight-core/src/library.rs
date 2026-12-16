@@ -25,7 +25,7 @@ pub struct Library {
     pub db_path: PathBuf,
     pub cache_dir: PathBuf,
     pub progress: Arc<Progress>,
-    /// Serialises disk-changing operations.
+    /// Keep scans and background renders from observing a file operation midway through a move.
     pub(crate) ops_lock: Mutex<()>,
     /// ExifTool kept open for on-demand reads (viewer info panel).
     exif: Mutex<Option<ExifTool>>,
@@ -39,6 +39,48 @@ pub struct RootInfo {
     pub online: bool,
     pub files: i64,
     pub last_scan_at: Option<String>,
+}
+
+/// Move user edits to the surviving asset in the same transaction as the file bindings.
+fn merge_annotations(conn: &Connection, from: i64, into: i64) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE asset AS dst SET
+           rating = MAX(dst.rating, src.rating), favorite = MAX(dst.favorite, src.favorite),
+           hidden = MAX(dst.hidden, src.hidden), color_label = COALESCE(dst.color_label, src.color_label),
+           notes = CASE WHEN COALESCE(dst.notes, '') = '' THEN src.notes
+                        WHEN COALESCE(src.notes, '') = '' OR src.notes = dst.notes THEN dst.notes
+                        ELSE dst.notes || char(10, 10) || src.notes END
+         FROM asset AS src WHERE src.id = ?1 AND dst.id = ?2",
+    )?
+    .execute(params![from, into])?;
+    conn.prepare_cached(
+        "INSERT INTO asset_tag (asset_id, tag_id, source, confidence)
+         SELECT ?2, tag_id, source, confidence FROM asset_tag WHERE asset_id = ?1
+         ON CONFLICT(asset_id, tag_id) DO UPDATE SET source = excluded.source, confidence = excluded.confidence
+           WHERE excluded.source = 'manual'",
+    )?
+    .execute(params![from, into])?;
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO collection_asset (collection_id, asset_id)
+         SELECT collection_id, ?2 FROM collection_asset WHERE asset_id = ?1",
+    )?
+    .execute(params![from, into])?;
+    if conn.table_exists(None, "ai_story_asset")? {
+        conn.prepare_cached(
+            "INSERT INTO ai_story_asset (story_id, asset_id, seq, caption)
+             SELECT story_id, ?2, seq, caption FROM ai_story_asset WHERE asset_id = ?1
+             ON CONFLICT(story_id, asset_id) DO UPDATE SET seq = MIN(seq, excluded.seq),
+               caption = CASE WHEN caption = '' THEN excluded.caption
+                              WHEN excluded.caption = '' OR caption = excluded.caption THEN caption
+                              ELSE caption || char(10, 10) || excluded.caption END",
+        )?
+        .execute(params![from, into])?;
+    }
+    conn.execute(
+        "DELETE FROM asset WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM file WHERE asset_id = ?1)",
+        [from],
+    )?;
+    Ok(())
 }
 
 impl Library {
@@ -199,6 +241,7 @@ impl Library {
     /// Like `run_pipeline`, but only walks the given library folders (e.g. one just added).
     /// Later stages only ever touch files that are new or changed, wherever they are.
     pub fn run_pipeline_for(&self, only_roots: Option<&[i64]>) -> Result<()> {
+        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
         let p = &self.progress;
         let mut conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
@@ -245,7 +288,7 @@ impl Library {
                 stats.missing
             ));
             dirty.extend(stats.dirty_dirs);
-            if !p.cancelled() {
+            if !p.cancelled() && !stats.incomplete {
                 conn.execute(
                     "UPDATE library_root SET last_scan_at = ?2 WHERE id = ?1",
                     params![root_id, now()],
@@ -490,13 +533,23 @@ impl Library {
             rel: String,
             size: i64,
             mtime: String,
-            asset_id: Option<i64>,
+            inherit_id: Option<i64>,
+            cloud: bool,
         }
         let loaded: Vec<Loaded> = {
+            // Only one file may carry an old asset ID into the new grouping, even if the
+            // files are now in different folders. Prefer its primary, then a surviving member.
             let mut st = conn.prepare(
-                "SELECT f.id, f.name, f.stem_lower, f.ext, f.media_class, f.rel_path, f.size, f.mtime, f.asset_id, m.num_json
+                "SELECT f.id, f.name, f.stem_lower, f.ext, f.media_class, f.rel_path, f.size, f.mtime,
+                        CASE WHEN f.id = COALESCE(p.id, (SELECT id FROM file
+                          WHERE asset_id = a.id AND state = 'present' AND media_class != 'sidecar'
+                          ORDER BY id LIMIT 1)) THEN a.id END, m.num_json, f.cloud
                  FROM file f LEFT JOIN metadata_raw m ON m.file_id = f.id
-                 WHERE f.volume_id = ?1 AND f.dir_rel = ?2 AND f.state = 'present'",
+                 LEFT JOIN asset a ON a.id = f.asset_id
+                 LEFT JOIN file p ON p.id = a.primary_file_id AND p.asset_id = a.id
+                   AND p.state = 'present' AND p.media_class != 'sidecar'
+                 WHERE f.volume_id = ?1 AND f.dir_rel = ?2 AND f.state = 'present'
+                 ORDER BY f.stem_lower, f.id",
             )?;
             let rows = st.query_map(params![vid, dir], |r| {
                 let num: Option<String> = r.get(9)?;
@@ -520,7 +573,8 @@ impl Library {
                     rel: r.get(5)?,
                     size: r.get(6)?,
                     mtime: r.get(7)?,
-                    asset_id: r.get(8)?,
+                    inherit_id: r.get(8)?,
+                    cloud: r.get(10)?,
                 })
             })?;
             rows.collect::<Result<_, _>>()?
@@ -544,7 +598,7 @@ impl Library {
             let mut sidecar_ts = None;
             let mut sidecar_geo = None;
             for (fid, role) in &g.members {
-                if *role == "sidecar" && by_id[fid].row.ext == "json" {
+                if *role == "sidecar" && by_id[fid].row.ext == "json" && !by_id[fid].cloud {
                     if let Some(m) = mount {
                         if let Some((t, geo)) = metadata::read_takeout_sidecar(&paths::join(m, &by_id[fid].rel)) {
                             sidecar_ts = sidecar_ts.or(t);
@@ -602,25 +656,16 @@ impl Library {
                 prim.ex.orientation.unwrap_or(1)
             );
 
-            let reuse = prim.asset_id.or_else(|| members.iter().find_map(|m| m.asset_id));
+            let reuse = prim.inherit_id.or_else(|| members.iter().find_map(|m| m.inherit_id));
             let asset_id = match reuse {
-                Some(id)
-                    if tx
-                        .query_row("SELECT 1 FROM asset WHERE id = ?1", [id], |_| Ok(()))
-                        .optional()?
-                        .is_some() =>
-                {
-                    id
-                }
-                _ => {
-                    tx.execute(
-                        "INSERT INTO asset (kind, created_at, updated_at) VALUES (?1, ?2, ?2)",
-                        params![g.kind, ts],
-                    )?;
+                Some(id) => id,
+                None => {
+                    tx.prepare_cached("INSERT INTO asset (kind, created_at, updated_at) VALUES (?1, ?2, ?2)")?
+                        .execute(params![g.kind, ts])?;
                     tx.last_insert_rowid()
                 }
             };
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE asset SET kind = ?2, taken_at_utc = ?3, taken_at_local = ?4, tz_offset_min = ?5, date_source = ?6,
                    date_confidence = ?7, width = ?8, height = ?9, orientation = ?10, duration_ms = ?11, latitude = ?12,
                    longitude = ?13, altitude = ?14, make = ?15, model = ?16, lens = ?17, primary_file_id = ?18,
@@ -628,7 +673,8 @@ impl Library {
                    thumb_key = ?19, updated_at = ?20, iso = ?21, f_number = ?22, exposure_s = ?23, focal_mm = ?24,
                    focal_35mm = ?25, ext = ?26, dir_rel = ?27, volume_id = ?28
                  WHERE id = ?1",
-                params![
+            )?
+            .execute(params![
                     asset_id,
                     g.kind,
                     best.as_ref().map(|b| b.utc.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
@@ -657,13 +703,13 @@ impl Library {
                     prim.row.ext,
                     dir,
                     vid
-                ],
-            )?;
+            ])?;
             for (fid, role) in &g.members {
-                tx.execute(
-                    "UPDATE file SET asset_id = ?2, role = ?3 WHERE id = ?1",
-                    params![fid, asset_id, role],
-                )?;
+                tx.prepare_cached("UPDATE file SET asset_id = ?2, role = ?3 WHERE id = ?1")?
+                    .execute(params![fid, asset_id, role])?;
+            }
+            for donor in members.iter().filter_map(|m| m.inherit_id).filter(|&id| id != asset_id) {
+                merge_annotations(&tx, donor, asset_id)?;
             }
         }
         tx.execute(
@@ -746,6 +792,7 @@ impl Library {
     /// Only the thumbnail stage: makes every thumbnail that is waiting (after a decoder change,
     /// a cleared cache, a rebuild request or an earlier pass that did not finish).
     pub fn run_thumbnails(&self) -> Result<()> {
+        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
         let t = std::time::Instant::now();
@@ -811,7 +858,8 @@ impl Library {
     /// the cache without asking for a pass, or a pass that nobody had asked for by name was cut
     /// short. Ask for the pass. Nothing is asked while files on connected drives still wait for
     /// their metadata (a scan that was stopped early): the next scan makes those thumbnails, and
-    /// made now they might need redoing once the orientation is known.
+    /// made now they might need redoing once the orientation is known. Without ExifTool the
+    /// metadata waits for good, so that is no reason to hold the thumbnails back.
     pub fn resume_waiting_thumbs(&self) -> Result<bool> {
         let conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
@@ -819,18 +867,27 @@ impl Library {
             return Ok(false);
         }
         let online = mounts.keys().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
-        let waiting: bool = conn.query_row(
+        let mut waiting: bool = conn.query_row(
             &format!(
                 "SELECT EXISTS (SELECT 1 FROM asset a JOIN file f ON f.id = a.primary_file_id
                                 WHERE a.thumb_status = 'pending' AND f.state = 'present' AND f.cloud = 0
-                                  AND f.volume_id IN ({online}))
-                    AND NOT EXISTS (SELECT 1 FROM file
-                                    WHERE state = 'present' AND meta_status = 'pending' AND cloud = 0
-                                      AND media_class NOT IN ('sidecar') AND volume_id IN ({online}))"
+                                  AND f.volume_id IN ({online}))"
             ),
             [],
             |r| r.get(0),
         )?;
+        if waiting && tools::exiftool().is_some() {
+            let scan_unfinished: bool = conn.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM file
+                                    WHERE state = 'present' AND meta_status = 'pending' AND cloud = 0
+                                      AND media_class NOT IN ('sidecar') AND volume_id IN ({online}))"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            waiting = !scan_unfinished;
+        }
         if waiting {
             Self::ask_thumb_pass(&conn)?;
         }
@@ -1043,7 +1100,7 @@ impl Library {
             .optional()?)
     }
 
-    fn locate_volume(&self, conn: &Connection, volume_id: i64) -> Option<PathBuf> {
+    pub(crate) fn locate_volume(&self, conn: &Connection, volume_id: i64) -> Option<PathBuf> {
         let key: String = conn
             .query_row("SELECT volume_key FROM volume WHERE id = ?1", [volume_id], |r| r.get(0))
             .ok()?;
@@ -1150,9 +1207,10 @@ impl Library {
 
 /// Everything needed to decode an asset's picture, as one query row.
 pub(crate) const SOURCE_COLS: &str = "a.id, f.volume_id, f.rel_path, f.media_class, a.orientation, a.width, a.height,
-    (SELECT px.rel_path FROM file px WHERE px.asset_id = a.id AND px.role = 'proxy' AND px.state = 'present' LIMIT 1),
+    (SELECT px.rel_path FROM file px WHERE px.asset_id = a.id AND px.role = 'proxy' AND px.state = 'present'
+       AND px.cloud = 0 AND px.volume_id = f.volume_id LIMIT 1),
     (SELECT lv.rel_path FROM file lv WHERE lv.asset_id = a.id AND lv.role = 'live_video' AND lv.state = 'present'
-       AND lv.cloud = 0 LIMIT 1),
+       AND lv.cloud = 0 AND lv.volume_id = f.volume_id LIMIT 1),
     f.cloud, a.thumb_status, a.thumb_path, a.thumb_error, a.thumb_key";
 
 pub(crate) struct SourceRow {

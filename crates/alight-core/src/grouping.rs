@@ -4,7 +4,8 @@
 //! RAW + JPG, an iPhone Live Photo (HEIC + MOV), an Insta360 shot
 //! (INSV + LRV, or INSP + DNG), plus XMP / AAE / Takeout JSON sidecars.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::hash::Hash;
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -44,21 +45,32 @@ fn insta_key(stem: &str) -> Option<String> {
     Some(format!("{}_{}", &c[1], &c[2]))
 }
 
+/// Keep first-seen order while grouping indices in a single pass.
+fn buckets<K: Eq + Hash>(entries: impl Iterator<Item = (K, usize)>) -> Vec<Vec<usize>> {
+    let mut slots = HashMap::new();
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for (key, i) in entries {
+        let slot = slots.entry(key).or_insert_with(|| {
+            out.push(Vec::new());
+            out.len() - 1
+        });
+        out[*slot].push(i);
+    }
+    out
+}
+
 pub fn group_dir(files: &[FileRow]) -> Vec<Group> {
     let mut groups = Vec::new();
     let mut used = vec![false; files.len()];
+    let by_id: HashMap<_, _> = files.iter().map(|f| (f.id, f)).collect();
 
     // 1. Insta360 shots share a timestamp + sequence across IMG_/VID_/LRV_ names.
-    let mut insta: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, f) in files.iter().enumerate() {
-        if class(f) == MediaClass::Sidecar {
-            continue;
-        }
-        if let Some(k) = insta_key(&f.stem_lower) {
-            insta.entry(k).or_default().push(i);
-        }
-    }
-    for idxs in insta.values() {
+    let insta = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| class(f) != MediaClass::Sidecar)
+        .filter_map(|(i, f)| Some((insta_key(&f.stem_lower)?, i)));
+    for idxs in buckets(insta) {
         let has_insta = idxs.iter().any(|&i| {
             matches!(
                 class(&files[i]),
@@ -76,7 +88,7 @@ pub fn group_dir(files: &[FileRow]) -> Vec<Group> {
             MediaClass::Raw => 4,
             _ => 5,
         };
-        let primary = *idxs.iter().min_by_key(|&&i| (rank(i), files[i].name.clone())).unwrap();
+        let primary = *idxs.iter().min_by_key(|&&i| (rank(i), &files[i].name)).unwrap();
         let members = idxs
             .iter()
             .map(|&i| {
@@ -101,13 +113,12 @@ pub fn group_dir(files: &[FileRow]) -> Vec<Group> {
     }
 
     // 2. Everything else pairs by file stem inside the folder.
-    let mut by_stem: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, f) in files.iter().enumerate() {
-        if !used[i] && class(f) != MediaClass::Sidecar {
-            by_stem.entry(f.stem_lower.as_str()).or_default().push(i);
-        }
-    }
-    for idxs in by_stem.values() {
+    let by_stem = files
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| !used[*i] && class(f) != MediaClass::Sidecar)
+        .map(|(i, f)| (f.stem_lower.as_str(), i));
+    for idxs in buckets(by_stem) {
         let pick = |c: &dyn Fn(MediaClass) -> bool| -> Vec<usize> {
             idxs.iter().copied().filter(|&i| c(class(&files[i]))).collect()
         };
@@ -142,7 +153,7 @@ pub fn group_dir(files: &[FileRow]) -> Vec<Group> {
 
         let mut videos_left = videos.clone();
         if let (Some(g), [v]) = (still.as_mut(), videos.as_slice()) {
-            let p = files.iter().find(|f| f.id == g.primary).unwrap();
+            let p = by_id[&g.primary];
             let vf = &files[*v];
             let same_id = matches!((&p.content_identifier, &vf.content_identifier), (Some(a), Some(b)) if a == b);
             let short = vf.duration_ms.map(|d| d <= LIVE_MAX_MS).unwrap_or(false);
@@ -178,17 +189,18 @@ pub fn group_dir(files: &[FileRow]) -> Vec<Group> {
 
     // 3. Sidecars: IMG_1.xmp / IMG_1.aae match by stem; IMG_1.JPG.json / IMG_1.JPG.xmp match by full name.
     let mut by_name: HashMap<String, usize> = HashMap::new();
-    let mut by_stem_group: HashMap<String, usize> = HashMap::new();
+    let mut by_stem_group: HashMap<&str, usize> = HashMap::new();
     for (gi, g) in groups.iter().enumerate() {
         for (fid, _) in &g.members {
-            if let Some(f) = files.iter().find(|f| f.id == *fid) {
-                by_name.insert(f.name.to_lowercase(), gi);
-                by_stem_group.entry(f.stem_lower.clone()).or_insert(gi);
-            }
+            let f = by_id[fid];
+            by_name.insert(f.name.to_lowercase(), gi);
+            by_stem_group.entry(f.stem_lower.as_str()).or_insert(gi);
         }
     }
     for f in files.iter().filter(|f| class(f) == MediaClass::Sidecar) {
-        let target = by_name.get(&f.stem_lower).or_else(|| by_stem_group.get(&f.stem_lower));
+        let target = by_name
+            .get(&f.stem_lower)
+            .or_else(|| by_stem_group.get(f.stem_lower.as_str()));
         if let Some(&gi) = target {
             groups[gi].members.push((f.id, "sidecar"));
         }
@@ -279,5 +291,39 @@ mod tests {
     fn same_stem_different_images_stay_apart() {
         let f = rows(&[("a.jpg", None, None), ("a.png", None, None)]);
         assert_eq!(group_dir(&f).len(), 2);
+    }
+
+    #[test]
+    fn large_directory_matches_sidecars_and_clips_by_sparse_file_ids() {
+        let mut files = Vec::new();
+        for n in 1..=2_000 {
+            for (ext, offset) in [("jpg", 1), ("mov", 3), ("jpg.json", 7)] {
+                let name = format!("IMG_{n:04}.{ext}");
+                let (stem_lower, ext) = split_name(&name);
+                files.push(FileRow {
+                    id: n * 10 + offset,
+                    name,
+                    stem_lower,
+                    class: Some(classify(&ext)),
+                    duration_ms: (ext == "mov").then_some(2_000),
+                    ext,
+                    ..Default::default()
+                });
+            }
+        }
+        files.reverse();
+        let groups = group_dir(&files);
+        assert_eq!(groups.len(), 2_000);
+        for g in groups {
+            assert_eq!(g.kind, "live");
+            assert_eq!(
+                g.members,
+                [
+                    (g.primary, "primary"),
+                    (g.primary + 2, "live_video"),
+                    (g.primary + 6, "sidecar")
+                ]
+            );
+        }
     }
 }

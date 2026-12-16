@@ -167,6 +167,7 @@
         <label class="opt" class:on={source === `offline:${o.name}`} class:off={!o.usable}>
           <input type="radio" name="map-source" value={`offline:${o.name}`} bind:group={source} disabled={!o.usable} />
           <span class="nm"><Package size={14} />离线包 · {o.name}</span>
+          {#if o.coord === 'gcj02'}<span class="tag">国内坐标</span>{/if}
           <span class="at">{o.usable ? `${zooms(o)}${fmtBytes(o.bytes)}` : '不能使用'}</span>
         </label>
       {/each}
@@ -235,13 +236,14 @@
     <h3>离线地图包</h3>
     <p class="muted small">
       没有网络也能看地图。支持栅格 MBTiles 文件（.mbtiles，里面是 png / jpg / webp 图片），可以用 MOBAC、QGIS 等工具制作，或下载现成的。添加只是登记文件位置，不会复制或修改它。
-      联网的地图加载失败时，离线包里有的区域也会自动顶上。
+      联网失败时，仅使用标明相同图源和坐标系的离线包补图。其他离线包可在上方单独选用。
     </p>
     {#each cfg.offline as o (o.name)}
       <div class="pack">
         <Package size={16} />
         <div class="pm">
-          <div>{o.name} <span class="muted small">{zooms(o)}{fmtBytes(o.bytes)}{o.format ? ` · ${o.format}` : ''}</span></div>
+          <div>{o.name} <span class="muted small">{zooms(o)}{fmtBytes(o.bytes)}{o.format ? ` · ${o.format}` : ''}
+            {#if o.scheme} · {o.scheme.toUpperCase()} · {o.coord === 'gcj02' ? 'GCJ-02' : 'WGS-84'}{/if}</span></div>
           <div class="mono path">{o.path}</div>
           {#if !o.usable}<div class="warn small">{o.problem ?? '文件打不开或格式不支持'}</div>{/if}
         </div>

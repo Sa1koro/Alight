@@ -432,7 +432,7 @@ async fn asset_image(
         Some(bytes) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg".to_string()),
-                (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
+                (header::CACHE_CONTROL, "private, no-store".to_string()),
                 (
                     header::CONTENT_DISPOSITION,
                     format!("inline; filename=\"alight-{id}.jpg\""),

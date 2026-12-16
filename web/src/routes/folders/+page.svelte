@@ -50,6 +50,7 @@
     filterQuery(filter.f, { dir: `${vol}:${dir}`, sub: sub ? '1' : '0', order, limit: String(PAGE), offset: String(offset) });
 
   let gen = 0;
+  const loading = new Map<number, Promise<void>>();
   $effect(() => {
     const q = baseQuery;
     const v = vol;
@@ -58,6 +59,11 @@
     sub;
     live.tick;
     const my = ++gen;
+    loading.clear();
+    sections = [];
+    ready = false;
+    menu = null;
+    sheet = null;
     error = '';
     untrack(() => selection.clear());
     (async () => {
@@ -95,9 +101,8 @@
     })();
   });
 
-  const loading = new Map<number, Promise<void>>();
   function need(si: number): Promise<void> {
-    if (sections[si]?.items) return Promise.resolve();
+    if (!sections[si] || sections[si].items) return Promise.resolve();
     const running = loading.get(si);
     if (running) return running;
     const my = gen;
@@ -106,7 +111,7 @@
         const res = await api.list(listQuery(si * PAGE));
         if (my === gen) sections = sections.with(si, { ...sections[si], items: res.items });
       } finally {
-        loading.delete(si);
+        if (my === gen) loading.delete(si);
       }
     })();
     loading.set(si, job);
@@ -157,9 +162,6 @@
   });
   const href = (f: Folder) => `/folders?vol=${f.vol}&dir=${encodeURIComponent(f.dir)}`;
   const allIds = $derived(sections.flatMap((s) => (s.items ?? []).map((a) => a.id)));
-  function reload() {
-    live.tick++;
-  }
 </script>
 
 <Gallery
@@ -222,7 +224,7 @@
   {#snippet footer()}<div style:height="var(--bottom-safe)"></div>{/snippet}
 </Gallery>
 
-<SelectionBar bind:this={bar} bind:sheet {selection} all={allIds} onchanged={reload} />
+<SelectionBar bind:this={bar} bind:sheet {selection} all={allIds} />
 {#if menu}
   <AssetMenu {menu} {selection} onopen={(id) => openViewer(id, allIds)} onsheet={(s) => (sheet = s)} onfavorite={(on) => bar?.favorite(on)} onclose={() => (menu = null)} />
 {/if}

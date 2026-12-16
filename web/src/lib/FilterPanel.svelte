@@ -1,5 +1,6 @@
 <script lang="ts">
   // All filters in one panel (drawer on desktop, bottom sheet on phones). Counts update live.
+  import { untrack } from 'svelte';
   import { api, type Facet } from './api';
   import { filter, filterQuery, activeCount, kindNames, type Filter } from './filter.svelte';
   import Star from '@lucide/svelte/icons/star';
@@ -8,18 +9,27 @@
   let { scope = {} }: { scope?: Record<string, string | undefined> } = $props();
 
   let facets = $state<Record<string, Facet[]> | null>(null);
-  let seq = 0;
-  let timer: ReturnType<typeof setTimeout>;
+  let error = $state('');
+  let retry = $state(0);
+  const query = $derived(filterQuery(filter.f, scope));
   $effect(() => {
-    const q = filterQuery(filter.f, scope);
-    clearTimeout(timer);
-    timer = setTimeout(async () => {
-      const my = ++seq;
+    const q = query;
+    retry;
+    error = '';
+    let cancelled = false;
+    const delay = untrack(() => (facets ? 200 : 0));
+    const timer = setTimeout(async () => {
       try {
         const f = await api.facets(q);
-        if (my === seq) facets = f;
-      } catch {}
-    }, facets ? 200 : 0);
+        if (!cancelled) facets = f;
+      } catch (e) {
+        if (!cancelled) error = String(e);
+      }
+    }, delay);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   });
 
   function set(patch: Partial<Filter>) {
@@ -146,7 +156,11 @@
     </div>
   </section>
 
-  {#if !facets}<p class="muted">正在统计…</p>{/if}
+  {#if error}
+    <p class="bad" role="alert">{error} <button onclick={() => retry++}>重试</button></p>
+  {:else if !facets}
+    <p class="muted">正在统计…</p>
+  {/if}
   {#if activeCount() > 0}<p class="muted small">{activeCount()} 个条件生效中</p>{/if}
 </div>
 

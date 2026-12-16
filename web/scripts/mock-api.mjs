@@ -46,6 +46,34 @@ for (const a of assets) {
 }
 const byId = new Map(assets.map((a) => [a.id, a]));
 
+// Enough families for two pages in the default library, with both paired media and sidecars.
+const duplicateFolders = ['E:\\Photos\\2020', 'K:\\Backup\\手机\\很长的路径名称'];
+const stackedGroups = Array.from({ length: Math.min(120, Math.floor(assets.length / 2)) }, (_, i) => {
+  const formats = i % 2 === 0
+    ? [['DNG', 24_000_000], ['JPG', 4_500_000], ['XMP', 800]]
+    : [['HEIC', 3_000_000], ['MOV', 2_200_000]];
+  const copies = assets.slice(i * 2, i * 2 + 2);
+  const bothOnline = copies.every((a) => a.online);
+  const stacks = copies.map((asset, copy) => {
+    const id = i * 10 + copy * 4 + 1;
+    const files = formats.map(([ext, size], part) => ({
+      file_id: id + part,
+      name: `IMG_${i + 1}.${ext}`,
+      size,
+      group_id: ext === 'XMP' ? null : i * 10 + part + 1,
+      sidecar: ext === 'XMP'
+    }));
+    return {
+      id, asset_id: asset.id, folder: duplicateFolders[copy], files, online: asset.online,
+      blocked: !asset.online ? '硬盘离线' : bothOnline ? null : `${files[0].name} 仅此一份可用`,
+      suggested_keep: copy === 0 || !bothOnline
+    };
+  });
+  const bytes = bothOnline ? stacks[1].files.reduce((n, file) => n + file.size, 0) : 0;
+  return { id: stacks[0].id, stacks, bytes };
+}).sort((a, b) => b.bytes - a.bytes || a.id - b.id);
+const stackedBytes = stackedGroups.reduce((total, group) => total + group.bytes, 0);
+
 function matches(a, q) {
   const kind = q.get('kind');
   if (kind && !kind.split('|').includes(a.kind)) return false;
@@ -149,8 +177,25 @@ http
       return json(res, { children: [...kids.values()], here: assets.filter((a) => a.folder === dir).length });
     }
     if (p === '/api/map/points') return json(res, assets.filter((a) => a.lat !== null && matches(a, q)).map((a) => [a.id, a.lat, a.lon]));
-    if (p === '/api/duplicates')
-      return json(res, { total: 2, wasted_bytes: 9_000_000, groups: [1, 2].map((g) => ({ id: g, size: 4_500_000, members: [{ file_id: g * 10, asset_id: assets[g].id, path: `E:\\Photos\\2020\\IMG_${g}.JPG`, suggested_keep: true, online: true }, { file_id: g * 10 + 1, asset_id: assets[g].id, path: `K:\\Backup\\手机\\很长的路径名称\\IMG_${g}.JPG`, suggested_keep: false, online: true }] })) });
+    if (p === '/api/duplicates' && q.get('stacked') === 'true') {
+      const offset = Math.max(0, Number(q.get('offset') ?? 0));
+      const limit = Math.min(500, Math.max(1, Number(q.get('limit') ?? 100)));
+      return json(res, { total: stackedGroups.length, wasted_bytes: stackedBytes, groups: stackedGroups.slice(offset, offset + limit) });
+    }
+    if (p === '/api/duplicates') {
+      const groups = [1, 2].map((id) => ({
+        id,
+        size: 4_500_000,
+        members: duplicateFolders.map((folder, copy) => ({
+          file_id: id * 10 + copy,
+          asset_id: assets[id]?.id ?? null,
+          path: `${folder}\\IMG_${id}.JPG`,
+          suggested_keep: copy === 0,
+          online: true
+        }))
+      }));
+      return json(res, { total: 2, wasted_bytes: 9_000_000, groups });
+    }
     if (p === '/api/ops') return json(res, [{ id: 1, kind: 'move', status: 'done', undo_of: null, note: '整理旅行照片', created_at: '2026-12-11T10:00:00Z', finished_at: '2026-12-11T10:00:05Z', files: 24, done: 24, failed: 0, bytes: 120_000_000 }]);
     if (p === '/api/tags' && req.method === 'GET') return json(res, [{ id: 1, name: '旅行', color: null, count: 1200 }, { id: 2, name: '家人', color: null, count: 860 }, { id: 3, name: '猫', color: null, count: 340 }]);
     if (p === '/api/albums' && req.method === 'GET') return json(res, [{ id: 1, name: '2023 京都', count: 412, cover: assets[100].id }, { id: 2, name: '毕业典礼', count: 88, cover: assets[2000].id }]);

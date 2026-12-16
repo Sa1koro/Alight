@@ -711,6 +711,10 @@ async fn cache_clear(State(lib): State<AppState>, Json(b): Json<ClearReq>) -> Ap
             if kind == "video" && !lock(&JOBS).is_empty() {
                 bail!("有视频正在转码，请稍后再清理");
             }
+            if kind == "tiles" {
+                freed += crate::map::clear_tile_cache(&lib)?.1;
+                continue;
+            }
             let dir = lib.cache_dir.join(kind);
             freed += crate::map::file_sizes(&dir).iter().sum::<u64>();
             if dir.is_dir() {

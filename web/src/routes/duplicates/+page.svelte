@@ -1,88 +1,167 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { api, ops, fmtBytes, thumbUrl, type OpView } from '$lib/api';
+  import { onDestroy, untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
+  import { api, ops, fmtBytes, thumbUrl, type DuplicateStack, type DuplicatePage, type DuplicateGroup, type OpView } from '$lib/api';
   import { openViewer } from '$lib/viewer-state.svelte';
+  import { live } from '$lib/live.svelte';
   import OpDialog from '$lib/OpDialog.svelte';
-  import { ui } from '$lib/ui.svelte';
+  import { toast, ui } from '$lib/ui.svelte';
   import Check from '@lucide/svelte/icons/check';
   import ChevronLeft from '@lucide/svelte/icons/chevron-left';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import ShieldCheck from '@lucide/svelte/icons/shield-check';
 
-  let data = $state<any>(null);
+  let data = $state.raw<DuplicatePage | null>(null);
   let offset = $state(0);
-  let selected = $state<Record<number, boolean>>({});
+  const selected = new SvelteMap<number, DuplicateStack>();
+  const pages = new Map<number, DuplicatePage>();
+  let busy = $state(false);
   let plan = $state<OpView | null>(null);
   let error = $state('');
+  let generation = 0;
 
-  async function load() {
+  async function load(start = 0, initial = false): Promise<void> {
+    const request = ++generation;
+    busy = true;
     try {
-      data = await api.duplicates(offset);
-      const s: Record<number, boolean> = {};
-      for (const g of data.groups) for (const m of g.members) s[m.file_id] = !m.suggested_keep && m.online;
-      selected = s;
+      const result = pages.get(start) ?? await api.duplicates(start);
+      if (request !== generation) return;
+      if (result.groups.some((g) => !g.stacks)) throw new Error('请更新后台以按整套素材查看重复文件');
+      if (start && !result.groups.length) return load();
+      if (initial) suggest(result.groups);
+      pages.set(start, result);
+      data = result;
+      offset = start;
       error = '';
+      document.querySelector('main')?.scrollTo({ top: 0 });
     } catch (e) {
-      error = String(e);
+      if (request === generation) error = String(e);
+    } finally {
+      if (request === generation) busy = false;
     }
   }
-  onMount(load);
 
-  const chosen = $derived(Object.entries(selected).filter(([, v]) => v).map(([k]) => Number(k)));
-  const chosenBytes = $derived(
-    data ? data.groups.reduce((n: number, g: any) => n + g.size * g.members.filter((m: any) => selected[m.file_id]).length, 0) : 0
-  );
+  // A scan can split an asset, change group IDs or remove a drive. Never
+  // apply suggestions automatically to a replacement set while reviewing it.
+  function refresh() {
+    const initial = generation === 0;
+    if (selected.size && !plan) toast('资料库已更新，请重新勾选要移入隔离区的素材。');
+    pages.clear();
+    selected.clear();
+    data = null;
+    load(offset, initial);
+  }
+  $effect(() => {
+    live.tick;
+    untrack(refresh);
+  });
+  onDestroy(() => { generation++; });
+
+  const chosen = $derived([...selected.values()].flatMap((s) => s.files));
+  const chosenBytes = $derived(chosen.reduce((sum, file) => sum + file.size, 0));
+  const onPage = $derived(data?.groups.reduce((count, g) => count + g.stacks.filter((s) => selected.has(s.id)).length, 0) ?? 0);
+
+  function suggest(groups: DuplicateGroup[]) {
+    for (const group of groups) {
+      for (const stack of group.stacks) {
+        if (stack.suggested_keep || stack.blocked) selected.delete(stack.id);
+        else selected.set(stack.id, stack);
+      }
+    }
+  }
+
+  // When swapping which folder to keep, release as few previously selected
+  // sets as necessary to keep an online match for each distinct media file.
+  function toggle(group: DuplicateGroup, stack: DuplicateStack) {
+    if (selected.delete(stack.id) || stack.blocked) return;
+    const needed = new Set(stack.files.filter((p) => !p.sidecar).map((p) => p.group_id));
+    const release = new Set<number>();
+    for (const other of group.stacks) {
+      if (other.id === stack.id || !other.online || selected.has(other.id)) continue;
+      for (const part of other.files) needed.delete(part.group_id);
+    }
+    for (const other of group.stacks) {
+      if (!selected.has(other.id)) continue;
+      for (const part of other.files) if (needed.delete(part.group_id)) release.add(other.id);
+    }
+    if (needed.size) return;
+    for (const id of release) selected.delete(id);
+    selected.set(stack.id, stack);
+  }
 
   async function planIt() {
+    if (busy || plan || !selected.size) return;
+    const request = ++generation;
     error = '';
+    busy = true;
     try {
-      plan = await ops.planQuarantine(chosen, '清理完全相同的重复文件');
+      const expected = new Map<number, { path: string; size: number }>();
+      for (const stack of selected.values()) {
+        const folder = stack.folder.replaceAll('\\', '/').replace(/\/$/, '');
+        for (const file of stack.files) expected.set(file.file_id, { path: `${folder}/${file.name}`, size: file.size });
+      }
+      const result = await ops.planQuarantine([...expected.keys()], '按整套素材清理重复文件');
+      const unexpected = result.items.some((item) => {
+        const file = item.file_id === null ? undefined : expected.get(item.file_id);
+        return !file || file.size !== item.size || file.path !== item.src.replaceAll('\\', '/');
+      });
+      if (request !== generation || unexpected) {
+        await ops.discard(result.id).catch(() => {});
+        if (request === generation) refresh();
+        return;
+      }
+      plan = result;
     } catch (e) {
-      error = String(e);
+      if (request === generation) error = String(e);
+    } finally {
+      if (request === generation) busy = false;
     }
   }
-  function page(d: number) {
-    offset = Math.max(0, offset + d * 100);
-    load();
-    document.querySelector('main')?.scrollTo({ top: 0 });
+  function finished(changed: boolean) {
+    plan = null;
+    if (!changed) return;
+    selected.clear();
+    live.tick++;
   }
-  // Split a path into folder and file name so the name stands out.
-  const split = (p: string) => {
-    const i = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/'));
-    return [p.slice(0, i + 1), p.slice(i + 1)];
-  };
 </script>
 
 <div class="page-pad">
   <h1 class="page-title">重复文件</h1>
   {#if error}<p class="bad">{error}</p>{/if}
   {#if data}
-    <p class="muted lead">
-      找到 <b>{data.total.toLocaleString()}</b> 组内容完全相同的文件，多出来的副本共占 <b>{fmtBytes(data.wasted_bytes)}</b>。
-      已默认勾选建议清理的副本。清理是把文件移进所在素材文件夹的隔离区，不会删除，可以在「操作记录」里撤销。
-      隔离区里的文件仍然占着空间，确认不要了再到<a href="/quarantine">隔离区</a>永久删除。
-    </p>
+    {#if data.total}
+      <p class="muted lead">
+        共 <b>{data.total.toLocaleString()}</b> 组，建议移出 <b>{fmtBytes(data.wasted_bytes)}</b>。
+        勾选一套会带上配对文件和旁车。换选保留位置时，系统会为每个原档留一份。<a href="/quarantine">查看隔离区</a>
+      </p>
+      <div class="bulk">
+        <button disabled={busy} onclick={() => suggest(data!.groups)}>本页按建议勾选</button>
+        <button disabled={busy || !selected.size} onclick={() => selected.clear()}>清空选择</button>
+      </div>
+    {/if}
 
     {#each data.groups as g (g.id)}
+      {@const ids = g.stacks.flatMap((s) => s.asset_id === null ? [] : [s.asset_id])}
       <div class="group card">
-        {#if g.members[0]?.asset_id}
-          <button class="thumb" onclick={() => openViewer(g.members[0].asset_id, [g.members[0].asset_id])}>
-            <img src={thumbUrl(g.members[0].asset_id)} alt="" loading="lazy" />
+        {#if ids.length}
+          <button class="thumb" aria-label="对比这组素材" onclick={() => openViewer(ids[0], ids)}>
+            <img src={thumbUrl(ids[0])} alt="" loading="lazy" />
           </button>
         {/if}
         <div class="members">
-          <div class="muted small tnum">{fmtBytes(g.size)} × {g.members.length} 份</div>
-          {#each g.members as m (m.file_id)}
-            {@const [folder, name] = split(m.path)}
-            <label class="m" class:on={selected[m.file_id]} class:off={!m.online}>
-              <input type="checkbox" bind:checked={selected[m.file_id]} disabled={!m.online} />
+          {#each g.stacks as stack (stack.id)}
+            {@const checked = selected.has(stack.id)}
+            <label class="m" class:on={checked} class:off={!stack.online}>
+              <input type="checkbox" checked={checked} disabled={busy || !!stack.blocked} onchange={() => toggle(g, stack)} />
               <div class="p">
-                <div class="name">
-                  {name}
-                  {#if m.suggested_keep}<span class="tag keep"><ShieldCheck size={12} />建议保留</span>{/if}
-                  {#if !m.online}<span class="tag offl">离线</span>{/if}
+                <div class="name mono">{stack.folder}
+                  {#if checked}<span class="tag offl">移入隔离区</span>
+                  {:else if stack.blocked}<span class="tag">{stack.blocked}</span>
+                  {:else}<span class="tag keep"><ShieldCheck size={12} />保留</span>{/if}
                 </div>
-                <div class="mono folder">{folder}</div>
+                {#each stack.files as file (file.file_id)}
+                  <div class="part"><span>{file.name}</span><span class="muted small tnum">{fmtBytes(file.size)}</span></div>
+                {/each}
               </div>
             </label>
           {/each}
@@ -94,9 +173,9 @@
 
     {#if data.total > 100}
       <div class="pager">
-        <button disabled={offset === 0} onclick={() => page(-1)}><ChevronLeft size={16} />上一页</button>
+        <button disabled={busy || offset === 0} onclick={() => load(offset - 100)}><ChevronLeft size={16} />上一页</button>
         <span class="muted tnum">{offset + 1} – {Math.min(offset + 100, data.total)} / {data.total.toLocaleString()}</span>
-        <button disabled={offset + 100 >= data.total} onclick={() => page(1)}>下一页<ChevronRight size={16} /></button>
+        <button disabled={busy || offset + 100 >= data.total} onclick={() => load(offset + 100)}>下一页<ChevronRight size={16} /></button>
       </div>
     {/if}
   {:else if !error}
@@ -106,20 +185,24 @@
 
 {#if data?.total}
   <div class="action glass" class:compact={ui.compact}>
-    <span class="tnum">已选 <b>{chosen.length}</b> 个副本 · {fmtBytes(chosenBytes)}</span>
+    <span class="tnum">已选 <b>{selected.size}</b> 套 · {chosen.length} 个文件 · {fmtBytes(chosenBytes)}
+      {#if selected.size > onPage}<small>含其他页 {selected.size - onPage} 套</small>{/if}
+    </span>
     <span class="grow"></span>
-    <button class="primary" disabled={!chosen.length} onclick={planIt}>移入隔离区…</button>
+    <button class="primary" disabled={busy || !chosen.length} onclick={planIt}>移入隔离区…</button>
   </div>
 {/if}
 
 {#if plan}
-  <OpDialog {plan} onclose={(changed) => ((plan = null), changed && load())} />
+  <OpDialog {plan} onclose={finished} />
 {/if}
 
 <style>
   .lead { max-width: 760px; line-height: 1.7; margin-bottom: 20px; }
   .lead a { color: var(--accent); }
   .lead a:hover { text-decoration: underline; }
+  .bulk { display: flex; gap: 8px; margin-bottom: 12px; }
+  .action small { display: block; color: var(--muted); }
   .group { display: flex; gap: 16px; padding: 14px; margin-bottom: 12px; }
   .thumb { padding: 0; border: 0; width: 120px; height: 120px; flex: none; border-radius: 10px; overflow: hidden; background: var(--panel-2); }
   .thumb img { width: 100%; height: 100%; object-fit: cover; }
@@ -129,10 +212,11 @@
   .m.on { border-color: rgba(239,93,85,.4); background: rgba(239,93,85,.07); }
   .m.off { opacity: .55; }
   .m input { margin-top: 3px; flex: none; }
-  .p { min-width: 0; }
+  .p { min-width: 0; flex: 1; }
   .name { font-weight: 550; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; word-break: break-all; }
-  .folder { color: var(--muted); word-break: break-all; margin-top: 2px; }
-  .tag { display: inline-flex; gap: 3px; align-items: center; font-size: 11px; padding: 1px 7px; border-radius: 5px; font-weight: 600; }
+  .part { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; overflow-wrap: anywhere; margin-top: 4px; }
+  .part .tnum { flex: none; }
+  .tag { font-family: var(--font); display: inline-flex; gap: 3px; align-items: center; font-size: 12px; padding: 1px 7px; border-radius: 5px; font-weight: 600; background: var(--panel-3); }
   .keep { background: rgba(68,192,138,.18); color: var(--good); }
   .offl { background: rgba(239,93,85,.18); color: var(--bad); }
   .none { text-align: center; color: var(--good); margin-top: 10vh; }
