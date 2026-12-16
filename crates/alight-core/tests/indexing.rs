@@ -224,6 +224,8 @@ fn ai_attachments_follow_edits_and_ignore_obsolete_or_unavailable_files() {
     let blue = preview().unwrap();
     assert_ne!(blue, red);
     assert!(image::open(&blue).unwrap().to_rgb8().get_pixel(0, 0)[2] > 240);
+    // Older renders of the asset do not pile up in the cache.
+    assert!(!red.exists() && !legacy.exists());
 
     let c = f.lib.conn().unwrap();
     c.execute("UPDATE file SET cloud = 1", []).unwrap();

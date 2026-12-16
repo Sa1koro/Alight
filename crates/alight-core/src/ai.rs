@@ -948,18 +948,34 @@ pub fn story_prompt(s: &Story, facts: &[Facts], extra: Option<&str>) -> String {
 
 // ---------- AI-sized previews ----------
 
-/// Only fingerprint locally available content. Stills may be edited while keeping the
-/// same timestamp and size. For large videos, sample the ends instead of reading gigabytes.
-fn image_version(path: &Path, motion: bool) -> Option<String> {
+/// Fingerprint of a local file for the AI preview cache. Size, modification time and the
+/// sampled quick hash (first and last 64 KiB) change with any real edit, and reading them stays
+/// cheap: a full hash read every RAW of a story pack from the disk again on each request.
+/// None for files that are not here (cloud-only placeholders are never opened).
+fn image_version(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || crate::volume::is_cloud_placeholder(&meta) {
         return None;
     }
-    if motion {
-        let quick = crate::hashing::quick_hash(path, meta.len()).ok()?;
-        Some(format!("{quick}:{:?}", meta.modified().ok()?))
-    } else {
-        crate::hashing::content_hash(path).ok()
+    let quick = crate::hashing::quick_hash(path, meta.len()).ok()?;
+    Some(format!("{quick}:{}:{:?}", meta.len(), meta.modified().ok()?))
+}
+
+/// Remove the other renders of this asset at this size (older versions and the legacy
+/// `<id>.jpg`). They live in the library's cache folder only. A caller still sending an old
+/// one keeps its open handle; where the system refuses, the file stays for the next time.
+fn prune_other_versions(out: &Path, asset_id: i64) {
+    let (Some(dir), Some(keep)) = (out.parent(), out.file_name()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let prefix = format!("{asset_id}.");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if name != keep && text.starts_with(&prefix) && text.ends_with(".jpg") {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -987,7 +1003,7 @@ impl Library {
             return Ok(None);
         }
         let mut src = media.as_source();
-        let Some(primary) = image_version(src.path, src.class.is_motion()) else {
+        let Some(primary) = image_version(src.path) else {
             return Ok(None);
         };
         // The path is immutable per version so a previous render cannot replace a newer
@@ -996,7 +1012,7 @@ impl Library {
         version.update(row.thumb_key.as_deref().unwrap_or_default().as_bytes());
         version.update(primary.as_bytes());
         for companion in [&mut src.proxy, &mut src.live_video] {
-            if let Some(key) = companion.and_then(|path| image_version(path, true)) {
+            if let Some(key) = companion.and_then(image_version) {
                 version.update(key.as_bytes());
             } else {
                 *companion = None;
@@ -1008,7 +1024,10 @@ impl Library {
             return Ok(Some(out));
         }
         match thumbs::render(&src, edge, &out) {
-            Ok(_) => Ok(Some(out)),
+            Ok(_) => {
+                prune_other_versions(&out, asset_id);
+                Ok(Some(out))
+            }
             Err(e) => {
                 tracing::debug!("ai preview failed for asset {asset_id}: {e}");
                 Ok(None)
