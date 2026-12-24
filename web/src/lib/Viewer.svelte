@@ -14,6 +14,7 @@
   import { chrome } from './chrome.svelte';
   import { live } from './live.svelte';
   import { ui, copyText, toast } from './ui.svelte';
+  import MiniMap from './MiniMap.svelte';
   import TagSheet from './TagSheet.svelte';
   import AlbumSheet from './AlbumSheet.svelte';
   import Sheet from './Sheet.svelte';
@@ -165,9 +166,10 @@
     const dir = f.rel_path.includes('/') ? f.rel_path.slice(0, f.rel_path.lastIndexOf('/')) : '';
     leave(`/folders?vol=${f.volume_id}&dir=${encodeURIComponent(dir)}&focus=${id}`);
   }
+  const gps = $derived(a && typeof a.latitude === 'number' && typeof a.longitude === 'number' ? { lat: a.latitude, lon: a.longitude } : null);
   function showMap() {
-    if (!a || a.latitude === null || a.latitude === undefined) return;
-    leave(`/map?lat=${a.latitude}&lon=${a.longitude}&focus=${a.id}`);
+    if (!a || !gps) return;
+    leave(`/map?lat=${gps.lat}&lon=${gps.lon}&focus=${a.id}`);
   }
   /** That day in the full timeline, with this photo highlighted. */
   function showDay() {
@@ -1106,17 +1108,21 @@
               </div>
             </li>
           {/if}
-          {#if a.latitude !== null && a.latitude !== undefined}
+          {#if gps}
             <li>
               <MapPin size={18} />
               <div>
-                <div><button class="jump" onclick={showMap} title="在地图上查看这一带的照片">{a.latitude.toFixed(5)}, {a.longitude.toFixed(5)}<ArrowUpRight size={13} /></button></div>
-                <div class="muted small">点坐标，在地图上看这一带的照片</div>
+                <button class="jump" onclick={showMap} title="在地图上查看这一带的照片">{gps.lat.toFixed(5)}, {gps.lon.toFixed(5)}<ArrowUpRight size={13} /></button>
               </div>
             </li>
           {/if}
         </ul>
+      {/if}
 
+      <!-- Outside the block above, which is rebuilt for every photo: the map is kept and only moves. -->
+      <MiniMap place={gps} onopen={showMap} />
+
+      {#if a}
         <h4>文件</h4>
         {#each files as f (f.id)}
           <div class="file">
@@ -1169,7 +1175,7 @@
         <button onclick={() => ((sheet = null), showFolder(primary))}><FolderOpen size={18} />在文件夹中显示</button>
       {/if}
       {#if day}<button onclick={() => ((sheet = null), showDay())}><Calendar size={18} />在时间轴上看这一天</button>{/if}
-      {#if a && a.latitude !== null && a.latitude !== undefined}<button onclick={() => ((sheet = null), showMap())}><MapPin size={18} />在地图上查看</button>{/if}
+      {#if gps}<button onclick={() => ((sheet = null), showMap())}><MapPin size={18} />在地图上查看</button>{/if}
       <button onclick={() => (sheet = 'album')}><BookImage size={18} />加入相册…</button>
     </div>
   </Sheet>
