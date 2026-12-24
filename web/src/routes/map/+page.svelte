@@ -6,7 +6,7 @@
   import { api, ApiError, mapApi, tileUrl, thumbUrl, type MapConfig, type MapPoint, type MapBounds, type TimelineAsset } from '$lib/api';
   import { gcjToWgs, wgsToGcj } from '$lib/geo';
   import { filter, filterQuery } from '$lib/filter.svelte';
-  import { openViewer } from '$lib/viewer-state.svelte';
+  import { openViewer, viewer } from '$lib/viewer-state.svelte';
   import { live } from '$lib/live.svelte';
   import { ui, toast } from '$lib/ui.svelte';
   import { Selection } from '$lib/selection.svelte';
@@ -379,8 +379,11 @@
   }
 
   // ---- "show this place" from a photo's details: /map?lat=..&lon=..&focus=<asset id> ----
+  // Derived from the query text, not from page.url: closing the viewer goes back in history, which hands
+  // out a new URL object for the same address. That must not count as a new place and move the map.
+  const search = $derived(page.url.search);
   const place = $derived.by(() => {
-    const sp = page.url.searchParams;
+    const sp = new URLSearchParams(search);
     const lat = Number(sp.get('lat'));
     const lon = Number(sp.get('lon'));
     if (!sp.get('lat') || !sp.get('lon') || !isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
@@ -398,13 +401,19 @@
   }
   $effect(() => {
     const p = place;
+    viewer.sameTarget; // asked for the same place again
     if (!p || !mapReady) return;
     untrack(() => {
       wanted = p;
-      map.jumpTo({ center: placePosition(p), zoom: 14, padding: panelPadding() });
+      fitted = true;
+      if (!cameraRestored) goToPlace(placePosition(p));
       if (ptsReady) showAround();
     });
   });
+  /** Never zooms out: someone looking closer than street level stays there. */
+  function goToPlace(center: [number, number]) {
+    map.jumpTo({ center, zoom: Math.max(14, map.getZoom()), padding: panelPadding() });
+  }
   /** Open the panel with the photos around the wanted place, and mark the photo we came from. */
   function showAround() {
     const w = wanted;
@@ -412,13 +421,40 @@
     wanted = null;
     // The photo's own point is already in the map's coordinates (they differ from GPS on GCJ-02 maps).
     const c = positions.get(w.focus ?? -1) ?? placePosition(w);
-    map.jumpTo({ center: c, zoom: 14, padding: panelPadding() });
+    if (!cameraRestored) goToPlace(c);
+    cameraRestored = false;
     pin?.remove();
     const dot = document.createElement('div');
     dot.className = 'here';
     pin = new maplibregl.Marker({ element: dot, subpixelPositioning: true }).setLngLat(c).addTo(map);
     showIds(idsInView(), w.focus);
   }
+
+  // ---- coming back to the map (Back from another page, reload) shows it as it was left ----
+  type Camera = { lat: number; lon: number; zoom: number };
+  let restored: Camera | null = null;
+  let cameraRestored = false;
+  /** Stored as GPS coordinates: the map source, and with it the coordinate system, may change in between. */
+  function cameraOptions(c: Camera) {
+    return { center: placePosition(c), zoom: c.zoom };
+  }
+  export const snapshot = {
+    capture(): Camera | null {
+      if (!map) return restored;
+      // The middle of the whole map, not of the part the photo panel leaves free.
+      const center = map.unproject([el.clientWidth / 2, el.clientHeight / 2]).wrap();
+      const [lat, lon] = coord === 'gcj02' ? gcjToWgs(center.lat, center.lng) : [center.lat, center.lng];
+      return { lat, lon, zoom: map.getZoom() };
+    },
+    restore(camera: Camera | null) {
+      if (!camera) return;
+      restored = camera;
+      fitted = true;
+      // Only while the jump to this address's place is still to come.
+      cameraRestored = !!place && (!mapReady || !!wanted);
+      map?.jumpTo({ ...cameraOptions(camera), padding: { top: 0, bottom: 0, left: 0, right: 0 } });
+    }
+  };
 
   const span = $derived.by(() => {
     const t = items.map((a) => a.taken).filter(Boolean) as string[];
@@ -442,8 +478,7 @@
       map = new maplibregl.Map({
         container: el,
         style: { version: 8, sources: { base: baseSource() }, layers: [{ id: 'base', type: 'raster', source: 'base' }] },
-        center: p ? placePosition(p) : [110, 30],
-        zoom: p ? 14 : 2,
+        ...(restored ? cameraOptions(restored) : { center: p ? placePosition(p) : [110, 30], zoom: p ? 14 : 2 }),
         attributionControl: { compact: true },
         dragRotate: false,
         pitchWithRotate: false

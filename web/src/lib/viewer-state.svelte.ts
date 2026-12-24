@@ -3,11 +3,13 @@
 import { goto, pushState } from '$app/navigation';
 import { page } from '$app/state';
 
-export const viewer = $state<{ id: number | null; index: number; count: number; dirty: boolean }>({
+export const viewer = $state<{ id: number | null; index: number; count: number; dirty: boolean; sameTarget: number }>({
   id: null,
   index: 0,
   count: 0,
-  dirty: false
+  dirty: false,
+  // Counts requests to go to the address the page already has (leaveViewer), e.g. the same place on the map.
+  sameTarget: 0
 });
 // Kept outside $state: it can hold hundreds of thousands of ids.
 let list: number[] = [];
@@ -26,11 +28,23 @@ export function closeViewer() {
 }
 /**
  * Close the viewer by going somewhere else (that day in the timeline, the map, a filtered view...).
- * The viewer's own history entry is replaced, so Back returns to the page it was opened from.
+ * The viewer's own history entry is dropped first, so Back returns to the page it was opened from.
+ * Replacing that entry instead does not work: SvelteKit gives it the same navigation index as the page
+ * below it, takes Back for a change of state only, and leaves the wrong page on screen.
  */
 export async function leaveViewer(target: string) {
-  if (location.pathname + location.search === target) return closeViewer();
-  await goto(target, { replaceState: true });
+  if (location.pathname + location.search === target) {
+    viewer.sameTarget++;
+    return closeViewer();
+  }
+  if (page.state.viewer) {
+    await new Promise<void>((done) => {
+      // The router handles the event first; go on once it has.
+      window.addEventListener('popstate', () => setTimeout(done), { once: true });
+      history.back();
+    });
+  }
+  await goto(target);
 }
 export function neighbour(delta: number): number | null {
   const j = viewer.index + delta;
