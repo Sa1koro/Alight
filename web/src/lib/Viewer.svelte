@@ -17,7 +17,7 @@
   import { ui, copyText, toast } from './ui.svelte';
   import PictureEditor from './PictureEditor.svelte';
   import { editedSize, type PictureEdit } from './crop';
-  import { playList } from './slideshow.svelte';
+  import { playList } from './slideshow-state.svelte';
   import { refreshStatus } from './server.svelte';
   import OpDialog from './OpDialog.svelte';
   import MiniMap from './MiniMap.svelte';

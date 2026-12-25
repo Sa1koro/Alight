@@ -24,7 +24,7 @@
   import CalendarSearch from '@lucide/svelte/icons/calendar-search';
   import Presentation from '@lucide/svelte/icons/presentation';
   import JumpSheet from '$lib/JumpSheet.svelte';
-  import { playFilter } from '$lib/slideshow.svelte';
+  import { playFilter } from '$lib/slideshow-state.svelte';
   import SearchX from '@lucide/svelte/icons/search-x';
 
   const query = $derived(filterQuery({ ...filter.f, dir: undefined }));

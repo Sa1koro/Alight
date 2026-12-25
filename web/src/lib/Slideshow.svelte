@@ -2,7 +2,7 @@
   // Full-screen slideshow. Photos cross-fade after a set time, videos play to their end.
   import { onDestroy, untrack } from 'svelte';
   import { api, thumbUrl, viewUrl, fileUrl, type AssetDetail } from './api';
-  import { order, stopSlideshow, type Show } from './slideshow.svelte';
+  import { order, stopSlideshow, type Show } from './slideshow-state.svelte';
   import { stored, save, toast, ui } from './ui.svelte';
   import X from '@lucide/svelte/icons/x';
   import Play from '@lucide/svelte/icons/play';

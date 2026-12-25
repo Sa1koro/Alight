@@ -6,7 +6,7 @@
   import Viewer from '$lib/Viewer.svelte';
   import { viewer } from '$lib/viewer-state.svelte';
   import Slideshow from '$lib/Slideshow.svelte';
-  import { slideshow } from '$lib/slideshow.svelte';
+  import { slideshow } from '$lib/slideshow-state.svelte';
   import { server, watchStatus, stageName } from '$lib/server.svelte';
   import { nav, isActive } from '$lib/nav';
   import { ui, initUi, setTheme, toasts, save } from '$lib/ui.svelte';

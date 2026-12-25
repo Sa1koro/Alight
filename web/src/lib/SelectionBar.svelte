@@ -25,7 +25,7 @@
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw-square';
   import RotateCw from '@lucide/svelte/icons/rotate-cw-square';
   import Presentation from '@lucide/svelte/icons/presentation';
-  import { playList } from './slideshow.svelte';
+  import { playList } from './slideshow-state.svelte';
   import { refreshStatus } from './server.svelte';
   import { loadPeople } from './people.svelte';
   import UserX from '@lucide/svelte/icons/user-x';
