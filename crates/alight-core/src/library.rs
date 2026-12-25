@@ -11,8 +11,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::dates::{self, DateInputs, ResolvedDate};
-use crate::gate::OpsGate;
 use crate::db::{self, now};
+use crate::gate::OpsGate;
 use crate::grouping::{self, FileRow};
 use crate::media::MediaClass;
 use crate::metadata::{self, ExifTool, Extracted};
@@ -58,7 +58,9 @@ fn moved_since(conn: &Connection, mounts: &HashMap<i64, PathBuf>, file_id: i64, 
 /// Like `moved_since`, for the primary file of an asset.
 fn primary_moved_since(conn: &Connection, mounts: &HashMap<i64, PathBuf>, asset_id: i64, used: &Path) -> Result<bool> {
     let file: Option<i64> = conn
-        .query_row("SELECT primary_file_id FROM asset WHERE id = ?1", [asset_id], |r| r.get(0))
+        .query_row("SELECT primary_file_id FROM asset WHERE id = ?1", [asset_id], |r| {
+            r.get(0)
+        })
         .optional()?
         .flatten();
     match file {
@@ -351,6 +353,9 @@ impl Library {
         if p.cancelled() {
             return Ok(());
         }
+        p.set_stage("查找地名", 0);
+        self.assign_places()?;
+        lap("查找地名");
 
         // 4. Thumbnails.
         self.thumbnail_stage(&mut conn, &mounts)?;

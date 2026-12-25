@@ -6,6 +6,7 @@ import FolderTree from '@lucide/svelte/icons/folder-tree';
 import CopyIcon from '@lucide/svelte/icons/copy';
 import History from '@lucide/svelte/icons/history';
 import HardDrive from '@lucide/svelte/icons/hard-drive';
+import MapPinned from '@lucide/svelte/icons/map-pinned';
 import Album from '@lucide/svelte/icons/book-image';
 import Sparkles from '@lucide/svelte/icons/sparkles';
 import Trash from '@lucide/svelte/icons/trash-2';
@@ -23,6 +24,7 @@ export type NavItem = {
 export const nav: NavItem[] = [
   { href: '/', label: '时间轴', icon: Images, tab: true, group: 'library' },
   { href: '/map', label: '地图', icon: MapIcon, tab: true, group: 'library' },
+  { href: '/places', label: '地点', icon: MapPinned, group: 'library' },
   { href: '/folders', label: '文件夹', icon: FolderTree, tab: true, group: 'library' },
   { href: '/albums', label: '相册', icon: Album, tab: true, group: 'library' },
   { href: '/ai', label: 'AI 素材包', icon: Sparkles, group: 'library' },

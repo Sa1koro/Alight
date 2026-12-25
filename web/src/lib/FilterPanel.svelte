@@ -35,17 +35,20 @@
   function set(patch: Partial<Filter>) {
     filter.f = { ...filter.f, ...patch };
   }
-  type ListKey = 'kind' | 'model' | 'lens' | 'ext' | 'tag';
+  type ListKey = 'kind' | 'model' | 'lens' | 'ext' | 'tag' | 'place';
   function toggle(key: ListKey, v: string) {
     const cur = filter.f[key] ?? [];
     set({ [key]: cur.includes(v) ? cur.filter((x) => x !== v) : [...cur, v] });
   }
   const on = (key: ListKey, v: string) => (filter.f[key] ?? []).includes(v);
 
-  const lists: { key: 'model' | 'lens' | 'ext'; label: string }[] = [
-    { key: 'model', label: '相机与设备' },
-    { key: 'lens', label: '镜头' },
-    { key: 'ext', label: '文件格式' }
+  // Where the choices come from, and the filter field they set.
+  const lists: { key: string; field: ListKey; label: string }[] = [
+    { key: 'country', field: 'place', label: '国家和地区' },
+    { key: 'city', field: 'place', label: '城市' },
+    { key: 'model', field: 'model', label: '相机与设备' },
+    { key: 'lens', field: 'lens', label: '镜头' },
+    { key: 'ext', field: 'ext', label: '文件格式' }
   ];
   let expanded = $state<Record<string, boolean>>({});
   let find = $state<Record<string, string>>({});
@@ -125,7 +128,7 @@
         <div class="opts">
           {#each shown(l.key) as o (o.value)}
             <label class="opt">
-              <input type="checkbox" checked={on(l.key, o.value)} onchange={() => toggle(l.key, o.value)} />
+              <input type="checkbox" checked={on(l.field, o.value)} onchange={() => toggle(l.field, o.value)} />
               <span class="lab">{label(o)}</span>
               <span class="cnt">{o.count.toLocaleString()}</span>
             </label>

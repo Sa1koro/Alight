@@ -25,6 +25,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "chrono",
+ "flate2",
  "image",
  "jpeg-decoder",
  "once_cell",

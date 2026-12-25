@@ -158,7 +158,7 @@
       <header class="top">
         {#if searchOpen}
           <button class="icon" onclick={closeSearch} aria-label="返回"><ArrowLeft size={20} /></button>
-          <input class="msearch" type="search" placeholder="搜索文件名或路径" bind:this={searchEl} bind:value={q} oninput={onSearch} enterkeyhint="search" />
+          <input class="msearch" type="search" placeholder="搜索地点、标签、备注、相机或文件名" bind:this={searchEl} bind:value={q} oninput={onSearch} enterkeyhint="search" />
         {:else}
           <h1 class="title">{path === '/' ? '栖光' : (current?.label ?? '栖光')}</h1>
           {#if running}
@@ -178,7 +178,7 @@
       <header class="top">
         <label class="search">
           <Search size={17} />
-          <input type="search" placeholder="搜索文件名或路径" bind:this={searchEl} bind:value={q} oninput={onSearch} />
+          <input type="search" placeholder="搜索地点、标签、备注、相机或文件名" bind:this={searchEl} bind:value={q} oninput={onSearch} />
           {#if q}<button class="icon clear" onclick={() => ((q = ''), onSearch())} aria-label="清除"><X size={15} /></button>{:else}<kbd>/</kbd>{/if}
         </label>
         <button class="fbtn" class:on={activeCount() > 0 || chrome.filterOpen} onclick={() => (chrome.filterOpen = !chrome.filterOpen)}>

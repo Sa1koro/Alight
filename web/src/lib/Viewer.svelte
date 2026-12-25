@@ -8,7 +8,7 @@
   // element's real size instead of a transform scale, so it stays sharp at any zoom in every browser.
   import { onDestroy, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
-  import { api, org, viewUrl, viewFullUrl, thumbUrl, fileUrl, fmtBytes, fmtDuration, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
+  import { api, org, viewUrl, viewFullUrl, thumbUrl, fileUrl, fmtBytes, fmtDuration, placePath, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
   import { viewer, closeViewer as close, leaveViewer as leave, step, neighbour } from './viewer-state.svelte';
   import { filter } from './filter.svelte';
   import { chrome } from './chrome.svelte';
@@ -178,6 +178,11 @@
   /** Everything taken with the same camera or lens. */
   function showSame(key: 'model' | 'lens', value: string) {
     filter.f = { [key]: [value] };
+    leave('/');
+  }
+  function showPlace(level: 'city' | 'district') {
+    if (!a?.place) return;
+    filter.f = { place: [placePath(a.place, level)] };
     leave('/');
   }
   function showTag(t: { id: number }) {
@@ -1112,7 +1117,14 @@
             <li>
               <MapPin size={18} />
               <div>
-                <button class="jump" onclick={showMap} title="在地图上查看这一带的照片">{gps.lat.toFixed(5)}, {gps.lon.toFixed(5)}<ArrowUpRight size={13} /></button>
+                {#if a.place}
+                  <div>
+                    {#if a.place.city}<button class="jump" onclick={() => showPlace('city')} title="查看在{a.place.city}拍的所有照片">{a.place.city}<ArrowUpRight size={13} /></button>{/if}
+                    {#if a.place.district}{' '}<button class="jump" onclick={() => showPlace('district')} title="查看在{a.place.district}拍的所有照片">{a.place.district}<ArrowUpRight size={13} /></button>{/if}
+                  </div>
+                  <div class="muted small">{[a.place.state, a.place.country].filter(Boolean).join('，')}</div>
+                {/if}
+                <button class="jump" class:muted={a.place} class:small={a.place} onclick={showMap} title="在地图上查看这一带的照片">{gps.lat.toFixed(5)}, {gps.lon.toFixed(5)}<ArrowUpRight size={13} /></button>
               </div>
             </li>
           {/if}

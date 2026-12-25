@@ -54,6 +54,12 @@ export type Progress = {
   last_error: string | null;
   log: string[];
 };
+export type PlaceName = { country: string; state: string; city: string; district: string };
+export type City = { path: string; country: string; state: string; city: string; count: number; last: string | null; cover: number };
+/** Address of a place for the `place` filter, down to `level`. */
+export function placePath(p: PlaceName, level: 'city' | 'district' = 'district') {
+  return [p.country, p.state, p.city, level === 'district' ? p.district : ''].filter(Boolean).join('/');
+}
 export type Facet = { value: string; label: string; count: number };
 export type Folder = { vol: number; dir: string; name: string; count: number; cover: number | null; online?: boolean };
 export type DuplicateStack = {
@@ -118,6 +124,7 @@ export const api = {
   months: (q = '') => req<Month[]>(`/api/timeline/months?${q}`),
   month: (ym: string, q = '') => req<TimelineAsset[]>(`/api/timeline/month/${ym}?${q}`),
   facets: (q = '') => req<Record<string, Facet[]>>(`/api/facets?${q}`),
+  places: () => req<City[]>('/api/places'),
   folders: (q = '') => req<{ children: Folder[]; here: number }>(`/api/folders?${q}`),
   list: (q = '') => req<{ total: number; items: (TimelineAsset & { name: string | null })[] }>(`/api/assets?${q}`),
   brief: (ids: number[], q = '') =>

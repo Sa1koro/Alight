@@ -594,6 +594,8 @@ pub struct Facts {
     pub duration_s: Option<f64>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    /// "中国 浙江省 杭州市 西湖区", under the same setting as the coordinates.
+    pub place: Option<String>,
     pub altitude_m: Option<i64>,
     pub camera: Option<String>,
     pub lens: Option<String>,
@@ -716,6 +718,7 @@ pub fn facts(conn: &Connection, ids: &[i64], p: &Privacy) -> Result<Vec<Facts>> 
                     duration_s: r.get::<_, Option<i64>>(8)?.map(|ms| (ms as f64 / 100.0).round() / 10.0),
                     lat,
                     lon,
+                    place: None,
                     altitude_m: if p.gps == "off" {
                         None
                     } else {
@@ -740,6 +743,9 @@ pub fn facts(conn: &Connection, ids: &[i64], p: &Privacy) -> Result<Vec<Facts>> 
             })
             .optional()?;
         if let Some(mut f) = row {
+            if p.gps != "off" {
+                f.place = crate::places::of_asset(conn, id)?.map(|x| x.path().replace('/', " "));
+            }
             f.tags = tag_st.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
             f.albums = album_st.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
             out.push(f);
@@ -774,6 +780,9 @@ pub fn facts_markdown(f: &Facts, n: usize) -> String {
     s.push_str(&format!("\n- 素材 ID：{}\n", f.id));
     if !f.caption.is_empty() {
         s.push_str(&format!("- 用户说明：{}\n", f.caption));
+    }
+    if let Some(p) = &f.place {
+        s.push_str(&format!("- 地点：{p}\n"));
     }
     if let (Some(lat), Some(lon)) = (f.lat, f.lon) {
         s.push_str(&format!("- 位置：{}, {}", coord(lat), coord(lon)));

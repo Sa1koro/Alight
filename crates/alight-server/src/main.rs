@@ -136,6 +136,11 @@ async fn serve(args: Args) -> anyhow::Result<()> {
     {
         let lib = lib.clone();
         std::thread::spawn(move || {
+            match lib.assign_places() {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("place names found for {n} photos"),
+                Err(e) => tracing::warn!("place names failed: {e:#}"),
+            }
             match thumb_housekeeping(&lib) {
                 Ok(0) => {}
                 Ok(n) => tracing::info!("{n} thumbnails are waiting to be made again"),
@@ -168,6 +173,7 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         .route("/api/duplicates", get(duplicates))
         .route("/api/map/points", get(map_points::map_points))
         .route("/api/facets", get(facets))
+        .route("/api/places", get(places))
         .route("/api/folders", get(folders))
         .route("/api/assets", get(list_assets))
         .route("/api/assets/brief", post(assets_brief))
@@ -514,6 +520,30 @@ async fn assets_brief(
     Ok(Json(json!(rows)))
 }
 
+/// Every city with photos: how many, the newest one as cover, and when it was last visited.
+async fn places(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        let c = lib.conn()?;
+        // SQLite fills the bare a.id from the row that has the MAX().
+        let mut st = c.prepare(&format!(
+            "SELECT p.city_path, p.country, p.state, p.city, COUNT(*), MAX(a.taken_at_local), a.id
+             FROM asset a JOIN place p ON p.id = a.place_id
+             WHERE p.path != '' AND {} GROUP BY p.city_path ORDER BY COUNT(*) DESC",
+            query::VISIBLE
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok(json!({
+                "path": r.get::<_, String>(0)?, "country": r.get::<_, String>(1)?, "state": r.get::<_, String>(2)?,
+                "city": r.get::<_, String>(3)?, "count": r.get::<_, i64>(4)?, "last": r.get::<_, Option<String>>(5)?,
+                "cover": r.get::<_, i64>(6)?
+            }))
+        })?;
+        Ok(json!(rows.collect::<Result<Vec<_>, _>>()?))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
 async fn facets(State(lib): State<AppState>, Query(f): Query<Filter>) -> ApiResult<Json<Value>> {
     let v = blocking(move || {
         let c = lib.conn()?;
@@ -677,6 +707,7 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
             })
             .collect::<Vec<_>>();
         let mut asset = asset;
+        asset["place"] = json!(alight_core::places::of_asset(&c, id)?);
         asset["tags"] = json!(lib.asset_tags(&c, id)?);
         asset["notes"] = json!(c.query_row("SELECT notes FROM asset WHERE id = ?1", [id], |r| r
             .get::<_, Option<String>>(0))?);

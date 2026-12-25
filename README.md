@@ -19,7 +19,8 @@ Windows 原生的媒体素材库：**就地索引**多块 NTFS 硬盘上的照�
 - 时间轴、文件夹视图、地图（按缩放聚合，点开看当地的照片），按相机、时间、标签、合集、评分等筛选
 - 标签、合集、评分、备注；可以导入 Eagle 资料库的标签
 - 跨盘查找内容完全相同的文件（大小 → 快速哈希 → BLAKE3）
-- 照片信息栏里有小地图，直接看到拍摄位置
+- 照片信息栏里有小地图和地名；可以按国家、城市浏览和筛选。地名在本机离线查找，坐标不会发到网上
+- 搜索框同时查找地点、标签、相册、备注、相机型号、文件名和路径，多个词用空格隔开
 - 地图瓦片由后台代取并缓存，可设置代理，也可以用离线地图包（栅格 MBTiles）
 
 会改动素材文件夹的操作只有下面这些，全部走「计划 → 确认 → 带日志执行」：
@@ -28,7 +29,7 @@ Windows 原生的媒体素材库：**就地索引**多块 NTFS 硬盘上的照�
 - 移动到真实的 Windows 文件夹：同盘直接移动；跨盘先复制并校验，原文件留在隔离区，可撤销
 - 清空隔离区：唯一会永久删除文件的功能。先列出每个文件和大小，需要明确确认；默认只删除确认别处还有一份的文件，不能撤销
 
-还没做：本地 GPU 的 AI 识别（人物、物体、文字）、地点名称（反向地理编码）、桌面壳（Tauri）。
+还没做：本地 GPU 的 AI 识别（人物、物体、文字）、桌面壳（Tauri）。
 
 ## AI 素材包、MCP 与 Obsidian
 
@@ -70,3 +71,10 @@ scripts/make-samples.sh samples
 | `web` | SvelteKit 前端 |
 | `scripts` | 开发辅助脚本 |
 | `packaging/windows` | Windows 打包文件 |
+
+## 地名数据
+
+内置地名（`crates/alight-core/data/places.tsv.gz`）由 `scripts/build-places.py` 生成，来源：
+[GeoNames](https://www.geonames.org/)（CC BY 4.0）、[Natural Earth](https://www.naturalearthdata.com/)（公有领域）、
+[Unicode CLDR](https://cldr.unicode.org/)（Unicode License）、[china-division](https://github.com/modood/Administrative-divisions-of-China)（MIT）。
+按最近的已知地点取名，边界附近可能差一个区。

@@ -32,11 +32,13 @@ pub struct Filter {
     pub dir: Option<String>,
     /// "0" / "false" = only this folder. Strings because query strings arrive as text.
     pub sub: Option<String>,
-    /// Text contained in a file name or path.
+    /// Words that must all occur in the path, notes, camera, place name, tags or albums.
     pub q: Option<String>,
     pub favorite: Option<String>,
     /// Bounding box `west,south,east,north` in degrees.
     pub bbox: Option<String>,
+    /// Place paths at any level ("日本", "中国/浙江省/杭州市"); `(none)` = no known place.
+    pub place: Option<String>,
     /// Tag ids; an asset matches if it has any of them. `(none)` = untagged.
     pub tag: Option<String>,
     /// Album (collection) id.
@@ -135,9 +137,35 @@ impl Filter {
                 }
             }
         }
-        if let Some(q) = self.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            w.push("EXISTS (SELECT 1 FROM file fq WHERE fq.asset_id = a.id AND fq.rel_path LIKE ? ESCAPE '\\')".into());
-            p.push(Sql::Text(format!("%{}%", like_escape(q))));
+        for word in self.q.as_deref().unwrap_or("").split_whitespace() {
+            w.push(
+                "(EXISTS (SELECT 1 FROM file fq WHERE fq.asset_id = a.id AND fq.rel_path LIKE ? ESCAPE '\\')
+                  OR a.notes LIKE ? ESCAPE '\\' OR a.model LIKE ? ESCAPE '\\'
+                  OR a.place_id IN (SELECT id FROM place WHERE search LIKE ? ESCAPE '\\')
+                  OR a.id IN (SELECT xq.asset_id FROM asset_tag xq JOIN tag tq ON tq.id = xq.tag_id
+                              WHERE tq.name LIKE ? ESCAPE '\\')
+                  OR a.id IN (SELECT xq.asset_id FROM collection_asset xq JOIN collection cq ON cq.id = xq.collection_id
+                              WHERE cq.name LIKE ? ESCAPE '\\'))"
+                    .into(),
+            );
+            let like = Sql::Text(format!("%{}%", like_escape(word)));
+            p.extend(std::iter::repeat_n(like, 6));
+        }
+        let places = values(&self.place);
+        if !places.is_empty() {
+            let mut parts = Vec::new();
+            for path in &places {
+                if path == NONE {
+                    parts.push("a.place_id IS NULL OR a.place_id = (SELECT id FROM place WHERE path = '')".to_string());
+                    continue;
+                }
+                // '0' sorts right after '/': the place itself and everything inside it.
+                parts.push("a.place_id IN (SELECT id FROM place WHERE path = ? OR (path >= ? AND path < ?))".into());
+                p.push(Sql::Text(path.clone()));
+                p.push(Sql::Text(format!("{path}/")));
+                p.push(Sql::Text(format!("{path}0")));
+            }
+            w.push(format!("({})", parts.join(" OR ")));
         }
         if truthy(&self.favorite) == Some(true) {
             w.push("a.favorite = 1".into());
@@ -261,6 +289,28 @@ pub fn facets(conn: &Connection, f: &Filter) -> Result<BTreeMap<&'static str, Ve
         })?;
         out.insert("tag", rows.collect::<Result<Vec<_>, _>>()?);
     }
+    {
+        let mut g = f.clone();
+        g.place = None;
+        let (w, p) = g.sql();
+        for (name, value, label) in [
+            ("country", "pl.country", "pl.country"),
+            ("city", "pl.city_path", "pl.city"),
+        ] {
+            let mut st = conn.prepare(&format!(
+                "SELECT {value}, {label}, COUNT(*) FROM asset a JOIN place pl ON pl.id = a.place_id
+                 WHERE {w} AND {label} != '' GROUP BY 1 ORDER BY 3 DESC LIMIT 500"
+            ))?;
+            let rows = st.query_map(rusqlite::params_from_iter(p.iter()), |r| {
+                Ok(FacetValue {
+                    value: r.get(0)?,
+                    label: r.get(1)?,
+                    count: r.get(2)?,
+                })
+            })?;
+            out.insert(name, rows.collect::<Result<Vec<_>, _>>()?);
+        }
+    }
     let (w, p) = {
         let mut g = f.clone();
         g.gps = None;
@@ -334,6 +384,66 @@ mod tests {
         assert!(w.contains("a.dir_rel >= ? AND a.dir_rel < ?"));
         assert_eq!(p.len(), 1 + 1 + 1 + 3);
         assert!(matches!(&p[1], Sql::Text(s) if s.starts_with("2021-05")));
+    }
+
+    #[test]
+    fn search_words_and_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(dir.path()).unwrap();
+        let c = lib.conn().unwrap();
+        c.execute_batch(
+            "INSERT INTO volume (id, volume_key) VALUES (1, 'v');
+             INSERT INTO library_root (id, volume_id, rel_path, added_at) VALUES (1, 1, '', '');
+             INSERT INTO asset (id, kind, latitude, longitude, notes, model, created_at, updated_at) VALUES
+               (1, 'photo', 30.2467, 120.1485, '和 100% 开心', 'iPhone 13', '', ''),
+               (2, 'photo', 35.0116, 135.7681, NULL, 'EOS R5', '', ''),
+               (3, 'photo', NULL, NULL, NULL, 'EOS R5', '', '');
+             INSERT INTO file (volume_id, root_id, rel_path, dir_rel, name, stem_lower, ext, media_class, size, mtime, asset_id)
+               SELECT 1, 1, 'trip/' || id || '.jpg', 'trip', id || '.jpg', id, 'jpg', 'image', 1, '', id FROM asset;
+             INSERT INTO tag (id, name) VALUES (1, '家人');
+             INSERT INTO asset_tag (asset_id, tag_id) VALUES (3, 1);",
+        )
+        .unwrap();
+        lib.assign_places().unwrap();
+        let find = |f: Filter| -> Vec<i64> {
+            let (w, p) = f.sql();
+            let mut st = c
+                .prepare(&format!("SELECT a.id FROM asset a WHERE {w} ORDER BY a.id"))
+                .unwrap();
+            let rows = st.query_map(rusqlite::params_from_iter(p), |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let q = |s: &str| {
+            find(Filter {
+                q: Some(s.into()),
+                ..Default::default()
+            })
+        };
+        assert_eq!(q("杭州"), [1]);
+        assert_eq!(q("kyoto"), [2]);
+        assert_eq!(q("trip r5"), [2, 3]);
+        assert_eq!(q("r5 家人"), [3]);
+        assert_eq!(q("100%"), [1]);
+        assert_eq!(q("trip 上海"), Vec::<i64>::new());
+        let at = |s: &str| {
+            find(Filter {
+                place: Some(s.into()),
+                ..Default::default()
+            })
+        };
+        assert_eq!(at("中国"), [1]);
+        assert_eq!(at("中国/浙江省/杭州市|日本"), [1, 2]);
+        assert_eq!(at("(none)"), [3]);
+        let f = facets(
+            &c,
+            &Filter {
+                place: Some("中国".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(f["country"].len(), 2, "the other countries stay selectable");
+        assert_eq!(f["model"].len(), 1);
     }
 
     #[test]
