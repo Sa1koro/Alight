@@ -58,8 +58,10 @@ mod map;
 mod map_points;
 mod mcp;
 mod media;
+mod models;
 mod organize;
 mod proxy;
+mod smart;
 
 type AppState = Arc<Library>;
 
@@ -136,6 +138,11 @@ async fn serve(args: Args) -> anyhow::Result<()> {
     {
         let lib = lib.clone();
         std::thread::spawn(move || {
+            match lib.assign_places() {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("place names found for {n} photos"),
+                Err(e) => tracing::warn!("place names failed: {e:#}"),
+            }
             match thumb_housekeeping(&lib) {
                 Ok(0) => {}
                 Ok(n) => tracing::info!("{n} thumbnails are waiting to be made again"),
@@ -147,8 +154,9 @@ async fn serve(args: Args) -> anyhow::Result<()> {
                 Err(e) => tracing::warn!("thumbnail check failed: {e:#}"),
             }
             if lib.thumb_retry_wanted() {
-                spawn_thumbnails(lib);
+                spawn_thumbnails(lib.clone());
             }
+            smart::spawn(lib);
         });
     }
 
@@ -168,16 +176,21 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         .route("/api/duplicates", get(duplicates))
         .route("/api/map/points", get(map_points::map_points))
         .route("/api/facets", get(facets))
+        .route("/api/places", get(places))
+        .route("/api/memories", get(memories))
+        .route("/api/recent", get(recent))
         .route("/api/folders", get(folders))
         .route("/api/assets", get(list_assets))
         .route("/api/assets/brief", post(assets_brief))
         .merge(organize::router())
         .merge(media::router())
         .merge(map::router())
+        .merge(smart::router())
         .merge(ai::router())
         .merge(mcp::router())
         .route("/api/ops", get(list_ops))
         .route("/api/ops/quarantine-duplicates", post(plan_quarantine))
+        .route("/api/ops/delete", post(plan_delete))
         .route("/api/ops/move", post(plan_move))
         .route("/api/ops/purge", post(plan_purge))
         .route("/api/quarantine", get(quarantine))
@@ -316,6 +329,7 @@ pub(crate) fn task_done(lib: &AppState) {
     if !lib.progress.cancelled() && lib.thumb_retry_wanted() {
         spawn_thumbnails(lib.clone());
     }
+    smart::kick();
 }
 
 /// Notice thumbnails that are out of date (different FFmpeg) or lost (files deleted) and mark
@@ -337,6 +351,7 @@ pub(crate) fn spawn_thumbnails(lib: AppState) -> bool {
             Err(_) => lib.progress.error("生成缩略图时出现内部错误，请查看日志".into()),
         }
         lib.progress.finish();
+        smart::kick();
     });
     true
 }
@@ -348,10 +363,11 @@ async fn cancel_scan(State(lib): State<AppState>) -> Json<Value> {
 
 // ---------- timeline ----------
 
+use alight_core::picture::PictureEdit;
 use alight_core::query::{self, Filter, VISIBLE};
 
 const TIMELINE_COLS: &str = "a.id, a.kind, a.taken_at_local, a.date_source, a.width, a.height, a.orientation,
-    a.duration_ms, a.thumb_status, a.favorite, v.online";
+    a.duration_ms, a.thumb_status, a.favorite, v.online, a.picture_edit";
 const TIMELINE_FROM: &str =
     "asset a LEFT JOIN file pf ON pf.id = a.primary_file_id LEFT JOIN volume v ON v.id = pf.volume_id";
 
@@ -360,6 +376,10 @@ fn timeline_row(r: &rusqlite::Row) -> rusqlite::Result<TimelineAsset> {
     let o: Option<i64> = r.get(6)?;
     if matches!(o, Some(5..=8)) {
         std::mem::swap(&mut w, &mut h);
+    }
+    if let (Some(e), Some(x), Some(y)) = (PictureEdit::parse(r.get::<_, Option<String>>(11)?.as_deref()), w, h) {
+        let (x, y) = e.size(x, y);
+        (w, h) = (Some(x), Some(y));
     }
     Ok(TimelineAsset {
         id: r.get(0)?,
@@ -446,7 +466,7 @@ fn num(s: &Option<String>) -> Option<i64> {
     s.as_deref().and_then(|v| v.parse().ok())
 }
 
-/// Flat, paged list of assets (folder view): `order` = name | taken (newest first).
+/// Flat, paged list of assets (folder view): `order` = name | added | random | taken (newest first).
 async fn list_assets(State(lib): State<AppState>, Query(q): Query<ListParams>) -> ApiResult<Json<Value>> {
     let v = blocking(move || {
         let c = lib.conn()?;
@@ -458,6 +478,8 @@ async fn list_assets(State(lib): State<AppState>, Query(q): Query<ListParams>) -
         )?;
         let order = match q.order.as_deref() {
             Some("name") => "a.dir_rel, pf.name COLLATE NOCASE, a.id",
+            Some("added") => "a.created_at DESC, a.id DESC",
+            Some("random") => "random()",
             _ => "a.taken_at_local DESC, a.id DESC",
         };
         let mut st = c.prepare(&format!(
@@ -468,7 +490,7 @@ async fn list_assets(State(lib): State<AppState>, Query(q): Query<ListParams>) -
         let rows = st
             .query_map(rusqlite::params_from_iter(p), |r| {
                 let mut v = serde_json::to_value(timeline_row(r)?).unwrap_or_default();
-                v["name"] = json!(r.get::<_, Option<String>>(11)?);
+                v["name"] = json!(r.get::<_, Option<String>>(12)?);
                 Ok(v)
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -512,6 +534,56 @@ async fn assets_brief(
     })
     .await?;
     Ok(Json(json!(rows)))
+}
+
+/// Every city with photos: how many, the newest one as cover, and when it was last visited.
+async fn places(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        let c = lib.conn()?;
+        // SQLite fills the bare a.id from the row that has the MAX().
+        let mut st = c.prepare(&format!(
+            "SELECT p.city_path, p.country, p.state, p.city, COUNT(*), MAX(a.taken_at_local), a.id
+             FROM asset a JOIN place p ON p.id = a.place_id
+             WHERE p.path != '' AND {} GROUP BY p.city_path ORDER BY COUNT(*) DESC",
+            query::VISIBLE
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok(json!({
+                "path": r.get::<_, String>(0)?, "country": r.get::<_, String>(1)?, "state": r.get::<_, String>(2)?,
+                "city": r.get::<_, String>(3)?, "count": r.get::<_, i64>(4)?, "last": r.get::<_, Option<String>>(5)?,
+                "cover": r.get::<_, i64>(6)?
+            }))
+        })?;
+        Ok(json!(rows.collect::<Result<Vec<_>, _>>()?))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct Today {
+    /// The date where the user is, `YYYY-MM-DD`.
+    date: chrono::NaiveDate,
+}
+
+async fn memories(State(lib): State<AppState>, Query(q): Query<Today>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!(blocking(move || lib.memories(q.date)).await?)))
+}
+
+/// The days on which something was added, newest first.
+async fn recent(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        let c = lib.conn()?;
+        let mut st = c.prepare(&format!(
+            "SELECT date(a.created_at, 'localtime'), COUNT(*) FROM asset a WHERE {VISIBLE} GROUP BY 1 ORDER BY 1 DESC LIMIT 400"
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok(json!({ "day": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)? }))
+        })?;
+        Ok(json!(rows.collect::<Result<Vec<_>, _>>()?))
+    })
+    .await?;
+    Ok(Json(v))
 }
 
 async fn facets(State(lib): State<AppState>, Query(f): Query<Filter>) -> ApiResult<Json<Value>> {
@@ -677,7 +749,15 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
             })
             .collect::<Vec<_>>();
         let mut asset = asset;
+        asset["hidden"] = json!(c.query_row("SELECT hidden FROM asset WHERE id = ?1", [id], |r| r
+            .get::<_, i64>(0))? != 0);
+        let picture: Option<String> =
+            c.query_row("SELECT picture_edit FROM asset WHERE id = ?1", [id], |r| r.get(0))?;
+        asset["picture_edit"] = json!(PictureEdit::parse(picture.as_deref()));
+        asset["edited"] = json!(alight_core::edits::of_asset(&c, id)?);
+        asset["place"] = json!(alight_core::places::of_asset(&c, id)?);
         asset["tags"] = json!(lib.asset_tags(&c, id)?);
+        asset["smart"] = Library::smart_detail(&c, id)?;
         asset["notes"] = json!(c.query_row("SELECT notes FROM asset WHERE id = ?1", [id], |r| r
             .get::<_, Option<String>>(0))?);
         let mut st = c.prepare(
@@ -749,6 +829,8 @@ const BROWSER_IMAGES: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "gif", "w
 struct ViewParams {
     /// "full" = original resolution (for 1:1 viewing) instead of a 2048 px preview.
     size: Option<String>,
+    /// "1" = without the user's turning and cropping.
+    unedited: Option<String>,
 }
 
 async fn asset_view(
@@ -758,19 +840,20 @@ async fn asset_view(
     req: Request,
 ) -> ApiResult<Response> {
     let full = q.size.as_deref() == Some("full");
+    let unedited = q.unedited.is_some();
     let l = lib.clone();
     let direct = blocking(move || {
         let c = l.conn()?;
-        let row: Option<(i64, String, Option<i64>)> = c
+        let row: Option<(i64, String, bool)> = c
             .query_row(
-                "SELECT f.id, f.ext, a.orientation FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1",
+                "SELECT f.id, f.ext, a.picture_edit IS NOT NULL FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         // Browsers honour EXIF orientation for JPEG themselves, so originals are fine to send.
         Ok(match row {
-            Some((fid, ext, _)) if BROWSER_IMAGES.contains(&ext.as_str()) => l.file_path(&c, fid)?,
+            Some((fid, ext, edited)) if BROWSER_IMAGES.contains(&ext.as_str()) && (unedited || !edited) => l.file_path(&c, fid)?,
             _ => None,
         })
     })
@@ -778,7 +861,7 @@ async fn asset_view(
     if let Some(p) = direct {
         return Ok(ServeFile::new(p).oneshot(req).await?.into_response());
     }
-    let preview = blocking(move || lib.preview_sized(id, full)).await?;
+    let preview = blocking(move || lib.preview_sized(id, full, unedited)).await?;
     Ok(jpeg_file(preview, req.headers()))
 }
 
@@ -870,6 +953,17 @@ struct QuarantineReq {
 
 async fn plan_quarantine(State(lib): State<AppState>, Json(b): Json<QuarantineReq>) -> ApiResult<Json<Value>> {
     let v = blocking(move || lib.plan_quarantine(&b.file_ids, true, b.note.as_deref())).await?;
+    Ok(Json(json!(v)))
+}
+
+#[derive(Deserialize)]
+struct DeleteReq {
+    asset_ids: Vec<i64>,
+}
+
+/// "Delete" in the UI: plan setting the assets aside in the quarantine.
+async fn plan_delete(State(lib): State<AppState>, Json(b): Json<DeleteReq>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || lib.plan_delete(&b.asset_ids, Some("手动删除"))).await?;
     Ok(Json(json!(v)))
 }
 

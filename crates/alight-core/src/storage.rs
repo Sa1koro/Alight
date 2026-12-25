@@ -93,7 +93,7 @@ impl Library {
         })
     }
 
-    /// Copy the database and thumbnail cache to `dest` (which must be empty or new), then point
+    /// Copy the database, thumbnail cache and AI models to `dest` (which must be empty or new), then point
     /// `alight.json` at it. Takes effect after a restart; the old folder is left untouched so the
     /// user can delete it once the new one works. Runs as a progress task, like a scan.
     pub fn copy_library_to(&self, dest: &Path) -> Result<()> {
@@ -114,13 +114,14 @@ impl Library {
             .execute("VACUUM INTO ?1", [db_dest.to_string_lossy().as_ref()])
             .context("复制数据库失败")?;
 
-        let files: Vec<PathBuf> = walkdir::WalkDir::new(&self.cache_dir)
+        let files: Vec<PathBuf> = [&self.cache_dir, &self.models_dir]
             .into_iter()
+            .flat_map(walkdir::WalkDir::new)
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
             .map(|e| e.into_path())
             .collect();
-        p.set_stage("复制缩略图", files.len() as u64);
+        p.set_stage("复制缩略图和模型", files.len() as u64);
         for f in &files {
             if p.cancelled() {
                 bail!("已取消。新位置里复制了一半的文件可以直接删除，当前库目录没有变化");

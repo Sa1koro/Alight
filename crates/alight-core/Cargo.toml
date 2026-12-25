@@ -19,6 +19,7 @@ image.workspace = true
 jpeg-decoder = { version = "0.3", default-features = false }
 tracing.workspace = true
 rayon.workspace = true
+flate2 = "1"
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]

@@ -10,6 +10,7 @@
   import Plus from '@lucide/svelte/icons/plus';
   import Pencil from '@lucide/svelte/icons/pencil';
   import Trash from '@lucide/svelte/icons/trash-2';
+  import EyeOff from '@lucide/svelte/icons/eye-off';
   import Heart from '@lucide/svelte/icons/heart';
 
   let albums = $state<Album[] | null>(null);
@@ -41,6 +42,10 @@
   function openTag(t: Tag) {
     if (editing) return (dialog = { kind: 'tag', id: t.id, name: t.name });
     filter.f = { tag: [String(t.id)] };
+    goto('/');
+  }
+  function openHidden() {
+    filter.f = { hidden: 'only' };
     goto('/');
   }
   function openFavorites() {
@@ -90,6 +95,10 @@
     <button class="album" onclick={openFavorites} disabled={editing}>
       <div class="cover fav"><Heart size={36} strokeWidth={1.5} fill="currentColor" /></div>
       <div class="name">收藏</div>
+    </button>
+    <button class="album" onclick={openHidden} disabled={editing}>
+      <div class="cover"><EyeOff size={34} strokeWidth={1.5} /></div>
+      <div class="name">已隐藏</div>
     </button>
     {#each albums ?? [] as a (a.id)}
       <button class="album" class:editing onclick={() => openAlbum(a)}>

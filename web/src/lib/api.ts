@@ -1,3 +1,4 @@
+import type { PictureEdit } from './crop';
 import { live } from './live.svelte';
 
 export type Month = { month: string; count: number };
@@ -54,6 +55,14 @@ export type Progress = {
   last_error: string | null;
   log: string[];
 };
+export type PlaceName = { country: string; state: string; city: string; district: string };
+export type City = { path: string; country: string; state: string; city: string; count: number; last: string | null; cover: number };
+/** Address of a place for the `place` filter, down to `level`. */
+export function placePath(p: PlaceName, level: 'city' | 'district' = 'district') {
+  return [p.country, p.state, p.city, level === 'district' ? p.district : ''].filter(Boolean).join('/');
+}
+export type Memory = { year: number; ids: number[]; cover: number };
+export type Memories = { near: boolean; years: Memory[] };
 export type Facet = { value: string; label: string; count: number };
 export type Folder = { vol: number; dir: string; name: string; count: number; cover: number | null; online?: boolean };
 export type DuplicateStack = {
@@ -118,6 +127,11 @@ export const api = {
   months: (q = '') => req<Month[]>(`/api/timeline/months?${q}`),
   month: (ym: string, q = '') => req<TimelineAsset[]>(`/api/timeline/month/${ym}?${q}`),
   facets: (q = '') => req<Record<string, Facet[]>>(`/api/facets?${q}`),
+  /** Days on which something came into the library, newest first. */
+  recent: () => req<{ day: string; count: number }[]>('/api/recent'),
+  /** Photos from this day in earlier years; `near`: from the days around it, as there are none. */
+  memories: (date: string) => req<Memories>(`/api/memories?date=${date}`),
+  places: () => req<City[]>('/api/places'),
   folders: (q = '') => req<{ children: Folder[]; here: number }>(`/api/folders?${q}`),
   list: (q = '') => req<{ total: number; items: (TimelineAsset & { name: string | null })[] }>(`/api/assets?${q}`),
   brief: (ids: number[], q = '') =>
@@ -128,8 +142,8 @@ export const api = {
     }),
   asset: (id: number) => req<AssetDetail>(`/api/assets/${id}`),
   /** `start` begins the conversion without a player attached; `force` asks for a real re-encode to H.264. */
-  streamStatus: (streamUrl: string, o: { start?: boolean; force?: boolean } = {}) =>
-    req<StreamStatus>(`${streamUrl}/status?${o.start ? 'start=1&' : ''}${o.force ? 'force=1' : ''}`),
+  streamStatus: (streamUrl: string, o: { start?: boolean; force?: boolean; pano?: boolean } = {}) =>
+    req<StreamStatus>(`${streamUrl}/status?${o.start ? 'start=1&' : ''}${o.pano ? 'pano=1&' : ''}${o.force ? 'force=1' : ''}`),
   retryThumb: (id: number) => req<{ ok: boolean; error: string | null }>(`/api/assets/${id}/thumb/retry`, { method: 'POST' }),
   roots: () => req<Root[]>('/api/roots'),
   addRoot: (path: string) =>
@@ -197,6 +211,15 @@ const send = <T>(method: string, url: string, body?: unknown) =>
   });
 
 /** Library-only organisation (tags, albums, favourites): stored in the database, never on media disks. */
+export type TimeEdit = { set: string } | { shift: number } | 'reset';
+/** WGS-84 coordinates. */
+export type PlaceEdit = { set: { lat: number; lon: number } } | 'remove' | 'reset';
+/** `turn`: quarter turns clockwise on top of what is there. */
+export type PictureChange = { set: PictureEdit } | { turn: 1 | 2 | 3 } | 'reset';
+export type LocatedNeighbour = { asset_id: number; latitude: number; longitude: number; place: PlaceName | null; minutes: number };
+/** `level`: 0 country .. 3 district. */
+export type PlaceHit = { path: string; level: number; latitude: number; longitude: number };
+
 export const org = {
   tags: () => req<Tag[]>('/api/tags'),
   createTag: (name: string, color?: string) => send<{ id: number }>('POST', '/api/tags', { name, color }),
@@ -205,12 +228,60 @@ export const org = {
   tagAssets: (asset_ids: number[], add: string[], remove: number[] = []) => send('POST', '/api/assets/tags', { asset_ids, add, remove }),
   update: (asset_ids: number[], patch: { favorite?: boolean; rating?: number; notes?: string; hidden?: boolean }) =>
     send('POST', '/api/assets/update', { asset_ids, ...patch }),
+  /** Correct capture time and position. Kept in the library; the files are not written. */
+  edit: (asset_ids: number[], patch: { time?: TimeEdit; place?: PlaceEdit }) =>
+    send<{ changed: number }>('POST', '/api/assets/edit', { asset_ids, ...patch }),
+  /** How photos are shown: turned, straightened, cropped. The files are not written. */
+  editPictures: (asset_ids: number[], change: PictureChange) =>
+    send<{ changed: number; thumb_epoch: number }>('POST', '/api/assets/picture', { asset_ids, change }),
+  locatedAround: (id: number) => req<LocatedNeighbour[]>(`/api/assets/${id}/located-around`),
+  searchPlaces: (q: string) => req<PlaceHit[]>(`/api/places/search?q=${encodeURIComponent(q)}`),
   albums: () => req<Album[]>('/api/albums'),
   createAlbum: (name: string) => send<{ id: number }>('POST', '/api/albums', { name }),
   renameAlbum: (id: number, name: string) => send('PATCH', `/api/albums/${id}`, { name }),
   deleteAlbum: (id: number) => send('DELETE', `/api/albums/${id}`),
   albumAssets: (id: number, add: number[], remove: number[] = []) => send('POST', `/api/albums/${id}/assets`, { add, remove })
 };
+
+// ---- local AI: search by description, people, text in pictures ----
+export type SmartTask = 'clip' | 'faces' | 'text';
+export type SmartSettings = Record<SmartTask, boolean> & { clip_model: string; hub: string; gpu: boolean; paused: boolean };
+export type SmartStatus = {
+  settings: SmartSettings;
+  models: { id: string; name: string; note: string; mb: number }[];
+  /** `counts` is null while the feature is off. */
+  tasks: Record<SmartTask, { on: boolean; installed: boolean; counts: { total: number; done: number; failed: number } | null }>;
+  phase: { name: 'off' | 'paused' | 'download' | 'waiting' | 'work' | 'group' | 'done' | 'error'; detail: string };
+  /** Bytes; total 0 = not known yet. */
+  download: { done: number; total: number };
+  gpu: boolean;
+  /** Pictures per minute. */
+  speed: number;
+  bytes: number;
+  unused_bytes: number;
+};
+export type SmartFailure = { asset: number; task: SmartTask; error: string; name: string | null };
+/** A face in a photo; `rect` is left, top, right, bottom as fractions of the picture. */
+export type Face = { id: number; person: number | null; name: string; rect: [number, number, number, number] };
+export type Person = { id: number; name: string; hidden: boolean; face: number | null; count: number };
+export const smart = {
+  status: () => req<SmartStatus>('/api/smart'),
+  save: (patch: Partial<SmartSettings>) => send<SmartStatus>('PUT', '/api/smart', patch),
+  retry: () => send<{ retried: number }>('POST', '/api/smart/retry'),
+  failures: () => req<SmartFailure[]>('/api/smart/failures'),
+  clear: (task: SmartTask) => send('POST', '/api/smart/clear', { task }),
+  cleanup: () => send<{ freed: number }>('POST', '/api/smart/cleanup'),
+  search: (text: string, q = '') => req<{ total: number; items: TimelineAsset[] }>(`/api/search/smart?text=${encodeURIComponent(text)}&${q}`),
+  similar: (id: number, q = '') => req<{ total: number; items: TimelineAsset[] }>(`/api/search/similar/${id}?${q}`),
+  people: (hidden = false) => req<{ on: boolean; people: Person[] }>('/api/people' + (hidden ? '?hidden=1' : '')),
+  updatePerson: (id: number, patch: { name?: string; hidden?: boolean; cover?: number }) => send('PATCH', `/api/people/${id}`, patch),
+  merge: (into: number, from: number[]) => send('POST', '/api/people/merge', { into, from }),
+  /** `person` 0 = somebody new, null = nobody. */
+  assign: (faces: number[], person: number | null, name?: string) =>
+    send<{ person: number | null }>('POST', '/api/people/assign', { faces, person, name }),
+  notInPhotos: (person: number, asset_ids: number[]) => send<{ removed: number }>('POST', `/api/people/${person}/remove`, { asset_ids })
+};
+export const faceUrl = (id: number) => stamped(`/api/faces/${id}/thumb`);
 
 // ---- map tiles: fetched and cached by the server, so phones on the LAN need no internet of their own ----
 export type MapPreset = {
@@ -292,6 +363,8 @@ export const thumbUrl = (id: number) => stamped(`/api/assets/${id}/thumb`);
 export const viewUrl = (id: number, attempt = 0) => stamped(`/api/assets/${id}/view${attempt ? `?r=${attempt}` : ''}`);
 /** Original resolution as JPEG, for formats whose normal view is a reduced preview (RAW, HEIC...). */
 export const viewFullUrl = (id: number) => stamped(`/api/assets/${id}/view?size=full`);
+/** Without the user's turning and cropping, for the editor. */
+export const viewUneditedUrl = (id: number) => stamped(`/api/assets/${id}/view?unedited=1`);
 export const fileUrl = (id: number) => `/api/files/${id}/content`;
 
 export function fmtBytes(n: number): string {
@@ -320,7 +393,8 @@ export const dateSourceLabel: Record<string, string> = {
   filename: '文件名',
   filename_date: '文件名（仅日期）',
   filename_epoch: '文件名时间戳',
-  mtime: '文件修改时间（不可靠）'
+  mtime: '文件修改时间（不可靠）',
+  manual: '手动修改'
 };
 
 export const kindLabel: Record<string, string> = {
@@ -389,6 +463,8 @@ const post = <T>(url: string, body?: unknown) =>
 
 export const ops = {
   planQuarantine: (file_ids: number[], note?: string) => post<OpView>('/api/ops/quarantine-duplicates', { file_ids, note }),
+  /** Set whole photos aside in the quarantine, also when they are the only copy. */
+  planDelete: (asset_ids: number[]) => post<OpView>('/api/ops/delete', { asset_ids }),
   planMove: (asset_ids: number[], dest: string, note?: string) => post<OpView>('/api/ops/move', { asset_ids, dest, note }),
   list: () => req<OpSummary[]>('/api/ops'),
   get: (id: number) => req<OpView>(`/api/ops/${id}`),

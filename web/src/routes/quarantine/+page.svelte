@@ -146,12 +146,12 @@
 
   const fmtTime = (s: string | null) => (s ? new Date(s).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }) : '');
   const what = (b: QuarantineBatch) =>
-    b.kind === 'quarantine' ? '重复文件' : b.kind === 'move' ? '跨盘移动后的原件' : b.kind === 'undo' ? '撤销移动后的副本' : `隔离批次 ${b.name}`;
+    b.kind === 'quarantine' ? (b.note === '手动删除' ? '手动删除的素材' : '重复文件') : b.kind === 'move' ? '跨盘移动后的原件' : b.kind === 'undo' ? '撤销移动后的副本' : `隔离批次 ${b.name}`;
 </script>
 
 <div class="page-pad" inert={!!purge || !!open}>
   <h1 class="page-title">隔离区</h1>
-  <p class="muted lead">重复副本和跨盘移动后的原件仍占用硬盘空间。可撤销原操作，或选中要永久删除的文件后核对清单。</p>
+  <p class="muted lead">删除的素材、重复副本和跨盘移动后的原件都先放在这里，仍占用硬盘空间。可撤销原操作，或选中要永久删除的文件后核对清单。</p>
 
   {#if missing}
     <p class="muted">当前运行的后台版本还不支持清理隔离区，更新栖光后这里会列出隔离区里的文件。</p>
@@ -236,7 +236,7 @@
                 {#if b.op_id === null}<span class="tag" title="当前资料库中找不到这一批的操作记录">来源未知</span>{/if}
                 {#if b.status && b.status !== 'done'}<span class="tag">{opStatusLabel[b.status] ?? b.status}</span>{/if}
               </div>
-              {#if b.note}<div class="note">{b.note}</div>{/if}
+              {#if b.note && b.note !== '手动删除'}<div class="note">{b.note}</div>{/if}
               <div class="muted small tnum">
                 {[`${b.files.toLocaleString()} 个文件`, fmtBytes(b.bytes), b.volume_label, fmtTime(b.created_at)].filter(Boolean).join(' · ')}
               </div>

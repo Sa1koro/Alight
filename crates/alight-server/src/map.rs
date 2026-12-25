@@ -257,9 +257,17 @@ fn agent(route: &Route) -> Result<ureq::Agent> {
     if let Some(a) = map.get(route) {
         return Ok(a.clone());
     }
+    let a = new_agent(route, Some(Duration::from_secs(15)))?;
+    map.insert(route.clone(), a.clone());
+    Ok(a)
+}
+
+/// `limit` is the time one request may take altogether, body included.
+pub(crate) fn new_agent(route: &Route, limit: Option<Duration>) -> Result<ureq::Agent> {
     let mut b = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(6)))
-        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(if limit.is_some() { 6 } else { 20 })))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_global(limit)
         .http_status_as_error(false)
         .user_agent(concat!(
             "Alight/",
@@ -278,9 +286,7 @@ fn agent(route: &Route) -> Result<ureq::Agent> {
         Route::Direct => b = b.proxy(None),
         Route::Proxy(p) => b = b.proxy(Some(parse_proxy(p)?)),
     }
-    let a: ureq::Agent = b.build().into();
-    map.insert(route.clone(), a.clone());
-    Ok(a)
+    Ok(b.build().into())
 }
 
 fn parse_proxy(p: &str) -> Result<ureq::Proxy> {

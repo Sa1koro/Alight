@@ -8,6 +8,8 @@ export type Filter = {
   from?: string;
   to?: string;
   gps?: string;
+  /** Place paths at any level: "日本", "中国/浙江省/杭州市". */
+  place?: string[];
   date?: string;
   q?: string;
   favorite?: boolean;
@@ -17,6 +19,12 @@ export type Filter = {
   album?: string;
   /** Minimum star rating. */
   rating?: string;
+  /** 'only' = the hidden photos, which no other view shows. */
+  hidden?: string;
+  /** Day it came into the library: YYYY-MM-DD. */
+  added?: string;
+  /** People (ids), all of them in the picture. */
+  person?: string[];
 };
 
 export const filter = $state<{ f: Filter }>({ f: {} });

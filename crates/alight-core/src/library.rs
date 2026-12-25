@@ -11,24 +11,29 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::dates::{self, DateInputs, ResolvedDate};
-use crate::gate::OpsGate;
 use crate::db::{self, now};
+use crate::gate::OpsGate;
 use crate::grouping::{self, FileRow};
 use crate::media::MediaClass;
 use crate::metadata::{self, ExifTool, Extracted};
+use crate::picture::PictureEdit;
 use crate::progress::Progress;
 use crate::scanner::{self, RootRef};
-use crate::{dedupe, paths, thumbs, tools, volume};
+use crate::{dedupe, edits, paths, thumbs, tools, volume};
 
 pub struct Library {
     pub dir: PathBuf,
     pub db_path: PathBuf,
     pub cache_dir: PathBuf,
+    /// Downloaded AI models.
+    pub models_dir: PathBuf,
     pub progress: Arc<Progress>,
     /// File operations hold it exclusively; indexing holds it shared one slice at a time.
     pub(crate) ops_gate: Arc<OpsGate>,
     /// ExifTool kept open for on-demand reads (viewer info panel).
     exif: Mutex<Option<ExifTool>>,
+    /// Vectors for search by description, loaded with the first search.
+    pub(crate) smart: crate::smart::Memory,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -58,7 +63,9 @@ fn moved_since(conn: &Connection, mounts: &HashMap<i64, PathBuf>, file_id: i64, 
 /// Like `moved_since`, for the primary file of an asset.
 fn primary_moved_since(conn: &Connection, mounts: &HashMap<i64, PathBuf>, asset_id: i64, used: &Path) -> Result<bool> {
     let file: Option<i64> = conn
-        .query_row("SELECT primary_file_id FROM asset WHERE id = ?1", [asset_id], |r| r.get(0))
+        .query_row("SELECT primary_file_id FROM asset WHERE id = ?1", [asset_id], |r| {
+            r.get(0)
+        })
         .optional()?
         .flatten();
     match file {
@@ -73,6 +80,7 @@ fn merge_annotations(conn: &Connection, from: i64, into: i64) -> Result<()> {
         "UPDATE asset AS dst SET
            rating = MAX(dst.rating, src.rating), favorite = MAX(dst.favorite, src.favorite),
            hidden = MAX(dst.hidden, src.hidden), color_label = COALESCE(dst.color_label, src.color_label),
+           picture_edit = COALESCE(dst.picture_edit, src.picture_edit),
            notes = CASE WHEN COALESCE(dst.notes, '') = '' THEN src.notes
                         WHEN COALESCE(src.notes, '') = '' OR src.notes = dst.notes THEN dst.notes
                         ELSE dst.notes || char(10, 10) || src.notes END
@@ -102,6 +110,7 @@ fn merge_annotations(conn: &Connection, from: i64, into: i64) -> Result<()> {
         )?
         .execute(params![from, into])?;
     }
+    crate::smart::merge(conn, from, into)?;
     conn.execute(
         "DELETE FROM asset WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM file WHERE asset_id = ?1)",
         [from],
@@ -116,9 +125,11 @@ impl Library {
             dir: dir.to_path_buf(),
             db_path: dir.join("library.db"),
             cache_dir: dir.join("cache"),
+            models_dir: dir.join("models"),
             progress: Arc::new(Progress::default()),
             ops_gate: Arc::default(),
             exif: Mutex::new(None),
+            smart: Default::default(),
         };
         std::fs::create_dir_all(&lib.cache_dir)?;
         db::open(&lib.db_path)?;
@@ -351,6 +362,9 @@ impl Library {
         if p.cancelled() {
             return Ok(());
         }
+        p.set_stage("查找地名", 0);
+        self.assign_places()?;
+        lap("查找地名");
 
         // 4. Thumbnails.
         self.thumbnail_stage(&mut conn, &mounts)?;
@@ -603,6 +617,7 @@ impl Library {
                         duration_ms: ex.duration_ms,
                         content_identifier: ex.content_identifier.clone(),
                         motion_photo: ex.motion_photo,
+                        equirect: ex.equirect,
                     },
                     ex,
                     rel: r.get(5)?,
@@ -700,6 +715,24 @@ impl Library {
                     tx.last_insert_rowid()
                 }
             };
+            let donors = || members.iter().filter_map(|m| m.inherit_id).filter(|&id| id != asset_id);
+            for donor in donors() {
+                edits::merge(&tx, donor, asset_id)?;
+            }
+            let facts = edits::reconcile(
+                &tx,
+                asset_id,
+                edits::Facts {
+                    utc: best.as_ref().map(|b| b.utc.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                    local: best.as_ref().map(|b| b.local.format("%Y-%m-%dT%H:%M:%S").to_string()),
+                    offset_min: best.as_ref().and_then(|b| b.offset_min),
+                    source: best.as_ref().map(|b| b.source.to_string()),
+                    confidence: best.as_ref().map(|b| b.confidence as i64).unwrap_or(0),
+                    lat: gps.map(|g| g.0),
+                    lon: gps.map(|g| g.1),
+                    alt: gps.and_then(|g| g.2),
+                },
+            )?;
             tx.prepare_cached(
                 "UPDATE asset SET kind = ?2, taken_at_utc = ?3, taken_at_local = ?4, tz_offset_min = ?5, date_source = ?6,
                    date_confidence = ?7, width = ?8, height = ?9, orientation = ?10, duration_ms = ?11, latitude = ?12,
@@ -712,18 +745,18 @@ impl Library {
             .execute(params![
                     asset_id,
                     g.kind,
-                    best.as_ref().map(|b| b.utc.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-                    best.as_ref().map(|b| b.local.format("%Y-%m-%dT%H:%M:%S").to_string()),
-                    best.as_ref().and_then(|b| b.offset_min),
-                    best.as_ref().map(|b| b.source),
-                    best.as_ref().map(|b| b.confidence).unwrap_or(0),
+                    facts.utc,
+                    facts.local,
+                    facts.offset_min,
+                    facts.source,
+                    facts.confidence,
                     prim.ex.width,
                     prim.ex.height,
                     prim.ex.orientation,
                     duration,
-                    gps.map(|g| g.0),
-                    gps.map(|g| g.1),
-                    gps.and_then(|g| g.2),
+                    facts.lat,
+                    facts.lon,
+                    facts.alt,
                     first(&|e| e.make.clone()),
                     first(&|e| e.model.clone()),
                     first(&|e| e.lens.clone()),
@@ -743,7 +776,7 @@ impl Library {
                 tx.prepare_cached("UPDATE file SET asset_id = ?2, role = ?3 WHERE id = ?1")?
                     .execute(params![fid, asset_id, role])?;
             }
-            for donor in members.iter().filter_map(|m| m.inherit_id).filter(|&id| id != asset_id) {
+            for donor in donors() {
                 merge_annotations(&tx, donor, asset_id)?;
             }
         }
@@ -1070,7 +1103,7 @@ impl Library {
             "UPDATE asset SET thumb_status = 'pending', thumb_error = NULL WHERE thumb_status IN ('ok', 'failed')",
             [],
         )?;
-        for sub in ["previews", "full"] {
+        for sub in ["previews", "full", "unedited"] {
             let dir = self.cache_dir.join(sub);
             if dir.is_dir() {
                 std::fs::remove_dir_all(&dir).with_context(|| format!("无法清空 {}", dir.display()))?;
@@ -1127,7 +1160,7 @@ impl Library {
             .replace('\\', "/"))
     }
 
-    fn asset_source(&self, conn: &Connection, asset_id: i64) -> Result<Option<SourceRow>> {
+    pub(crate) fn asset_source(&self, conn: &Connection, asset_id: i64) -> Result<Option<SourceRow>> {
         Ok(conn
             .query_row(
                 &format!("SELECT {SOURCE_COLS} FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1"),
@@ -1208,18 +1241,24 @@ impl Library {
 
     /// Large preview for formats the browser cannot show (HEIC, RAW, TIFF...). Cached.
     pub fn preview(&self, asset_id: i64) -> Result<PathBuf> {
-        self.preview_sized(asset_id, false)
+        self.preview_sized(asset_id, false, false)
     }
 
-    /// `full` keeps the original resolution (for 1:1 viewing) instead of 2048 pixels.
-    pub fn preview_sized(&self, asset_id: i64, full: bool) -> Result<PathBuf> {
+    /// `full` keeps the original resolution (for 1:1 viewing) instead of 2048 pixels. `unedited`
+    /// leaves out the user's turning and cropping, for the editor.
+    pub fn preview_sized(&self, asset_id: i64, full: bool, unedited: bool) -> Result<PathBuf> {
         let conn = self.conn()?;
-        let row = self.asset_source(&conn, asset_id)?.context("没有这个项目")?;
+        let mut row = self.asset_source(&conn, asset_id)?.context("没有这个项目")?;
+        let unedited = unedited && row.picture_edit.take().is_some();
         // The cache name carries the source file's identity, so an edited file gets a new preview.
-        let sub = if full { "full" } else { "previews" };
+        let sub = match (full, unedited) {
+            (_, true) => "unedited",
+            (true, _) => "full",
+            _ => "previews",
+        };
         let out = thumbs::cache_path(&self.cache_dir, sub, asset_id);
         let stamp = out.with_extension("key");
-        let mut key = row.thumb_key.clone().unwrap_or_default();
+        let mut key = row.picture_key();
         if row.class == MediaClass::ImageSpecial {
             // These go through FFmpeg, and what it returns depends on its version (an old one
             // gives a wrong picture for iPhone HEIC): a different FFmpeg means a new preview.
@@ -1248,7 +1287,7 @@ pub(crate) const SOURCE_COLS: &str = "a.id, f.volume_id, f.rel_path, f.media_cla
        AND px.cloud = 0 AND px.volume_id = f.volume_id LIMIT 1),
     (SELECT lv.rel_path FROM file lv WHERE lv.asset_id = a.id AND lv.role = 'live_video' AND lv.state = 'present'
        AND lv.cloud = 0 AND lv.volume_id = f.volume_id LIMIT 1),
-    f.cloud, a.thumb_status, a.thumb_path, a.thumb_error, a.thumb_key";
+    f.cloud, a.thumb_status, a.thumb_path, a.thumb_error, a.thumb_key, a.picture_edit";
 
 pub(crate) struct SourceRow {
     pub asset_id: i64,
@@ -1256,14 +1295,15 @@ pub(crate) struct SourceRow {
     rel: String,
     class: MediaClass,
     orientation: Option<i64>,
-    size: Option<(u32, u32)>,
+    pub size: Option<(u32, u32)>,
     proxy: Option<String>,
     live: Option<String>,
     pub cloud: bool,
     pub thumb_status: String,
     pub thumb_path: Option<String>,
     pub thumb_error: Option<String>,
-    pub thumb_key: Option<String>,
+    thumb_key: Option<String>,
+    picture_edit: Option<String>,
 }
 
 pub(crate) fn source_row(r: &rusqlite::Row) -> rusqlite::Result<SourceRow> {
@@ -1285,10 +1325,21 @@ pub(crate) fn source_row(r: &rusqlite::Row) -> rusqlite::Result<SourceRow> {
         thumb_path: r.get(11)?,
         thumb_error: r.get(12)?,
         thumb_key: r.get(13)?,
+        picture_edit: r.get(14)?,
     })
 }
 
 impl SourceRow {
+    /// Changes whenever the picture would look different: other file, other rotation, edited here.
+    pub fn picture_key(&self) -> String {
+        let mut key = self.thumb_key.clone().unwrap_or_default();
+        if let Some(e) = &self.picture_edit {
+            key.push_str("|edit ");
+            key.push_str(e);
+        }
+        key
+    }
+
     /// Absolute paths, or None while the volume is offline. Companion files share the volume.
     pub fn locate(&self, mount_of: impl Fn(i64) -> Option<PathBuf>) -> Option<MediaSource> {
         let m = mount_of(self.volume_id)?;
@@ -1299,6 +1350,7 @@ impl SourceRow {
             size: self.size,
             proxy: self.proxy.as_ref().map(|p| paths::join(&m, p)),
             live: self.live.as_ref().map(|p| paths::join(&m, p)),
+            edit: PictureEdit::parse(self.picture_edit.as_deref()),
         })
     }
 }
@@ -1307,9 +1359,10 @@ pub(crate) struct MediaSource {
     pub path: PathBuf,
     pub class: MediaClass,
     orientation: Option<i64>,
-    size: Option<(u32, u32)>,
+    pub size: Option<(u32, u32)>,
     proxy: Option<PathBuf>,
     live: Option<PathBuf>,
+    edit: Option<PictureEdit>,
 }
 
 impl MediaSource {
@@ -1321,12 +1374,13 @@ impl MediaSource {
             orientation: self.orientation,
             live_video: self.live.as_deref(),
             expect: self.size,
+            edit: self.edit.clone(),
         }
     }
 }
 
 /// One line for the database and the UI.
-fn short_error(e: &anyhow::Error) -> String {
+pub(crate) fn short_error(e: &anyhow::Error) -> String {
     let s = format!("{e:#}").replace(['\r', '\n'], " ");
     s.chars().take(300).collect()
 }

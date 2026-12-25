@@ -1,8 +1,9 @@
 <script lang="ts">
   // All filters in one panel (drawer on desktop, bottom sheet on phones). Counts update live.
   import { untrack } from 'svelte';
-  import { api, type Facet } from './api';
+  import { api, faceUrl, type Facet } from './api';
   import { filter, filterQuery, activeCount, kindNames, type Filter } from './filter.svelte';
+  import { people, loadPeople } from './people.svelte';
   import Star from '@lucide/svelte/icons/star';
   import Search from '@lucide/svelte/icons/search';
 
@@ -35,19 +36,24 @@
   function set(patch: Partial<Filter>) {
     filter.f = { ...filter.f, ...patch };
   }
-  type ListKey = 'kind' | 'model' | 'lens' | 'ext' | 'tag';
+  type ListKey = 'kind' | 'model' | 'lens' | 'ext' | 'tag' | 'place' | 'person';
   function toggle(key: ListKey, v: string) {
     const cur = filter.f[key] ?? [];
     set({ [key]: cur.includes(v) ? cur.filter((x) => x !== v) : [...cur, v] });
   }
   const on = (key: ListKey, v: string) => (filter.f[key] ?? []).includes(v);
 
-  const lists: { key: 'model' | 'lens' | 'ext'; label: string }[] = [
-    { key: 'model', label: '相机与设备' },
-    { key: 'lens', label: '镜头' },
-    { key: 'ext', label: '文件格式' }
+  // Where the choices come from, and the filter field they set.
+  const lists: { key: string; field: ListKey; label: string }[] = [
+    { key: 'country', field: 'place', label: '国家和地区' },
+    { key: 'city', field: 'place', label: '城市' },
+    { key: 'model', field: 'model', label: '相机与设备' },
+    { key: 'lens', field: 'lens', label: '镜头' },
+    { key: 'ext', field: 'ext', label: '文件格式' }
   ];
   let expanded = $state<Record<string, boolean>>({});
+  loadPeople();
+  const faces = $derived(expanded.person ? people.list : people.list.filter((p, i) => i < 10 || on('person', String(p.id))));
   let find = $state<Record<string, string>>({});
   function shown(key: string) {
     let all = facets?.[key] ?? [];
@@ -90,6 +96,21 @@
     </div>
   </section>
 
+  {#if people.list.length}
+    <section>
+      <h3>人物 <span class="faint">选几个人就找他们同时在的照片</span></h3>
+      <div class="faces">
+        {#each faces as p (p.id)}
+          <button class="face" class:on={on('person', String(p.id))} onclick={() => toggle('person', String(p.id))} title={p.name || '未命名'} aria-pressed={on('person', String(p.id))}>
+            {#if p.face}<img src={faceUrl(p.face)} alt="" loading="lazy" />{/if}
+            <span>{p.name || '未命名'}</span>
+          </button>
+        {/each}
+      </div>
+      {#if people.list.length > 10}<button class="link" onclick={() => (expanded.person = !expanded.person)}>{expanded.person ? '收起' : `显示全部 ${people.list.length} 人`}</button>{/if}
+    </section>
+  {/if}
+
   {#if (facets?.tag?.length ?? 0) > 0}
     <section>
       <h3>标签</h3>
@@ -125,7 +146,7 @@
         <div class="opts">
           {#each shown(l.key) as o (o.value)}
             <label class="opt">
-              <input type="checkbox" checked={on(l.key, o.value)} onchange={() => toggle(l.key, o.value)} />
+              <input type="checkbox" checked={on(l.field, o.value)} onchange={() => toggle(l.field, o.value)} />
               <span class="lab">{label(o)}</span>
               <span class="cnt">{o.count.toLocaleString()}</span>
             </label>
@@ -171,6 +192,12 @@
   h3 { font-size: 13px; font-weight: 600; color: var(--muted); margin: 0 0 10px; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .chips.scroll { max-height: 112px; overflow: auto; }
+  .faces { display: grid; grid-template-columns: repeat(auto-fill, minmax(58px, 1fr)); gap: 10px 6px; }
+  .face { flex-direction: column; gap: 4px; padding: 0; border: 0; background: none; font-size: 12px; min-width: 0; color: var(--muted); }
+  .face:hover:not(:disabled) { background: none; color: var(--text); }
+  .face img { width: 48px; height: 48px; border-radius: 50%; object-fit: cover; outline: 2px solid transparent; outline-offset: 2px; }
+  .face.on { color: var(--accent); font-weight: 600; } .face.on img { outline-color: var(--accent); }
+  .face span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .range { display: flex; gap: 8px; margin-top: 10px; }
   .range label { flex: 1; display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
   .range input { flex: 1; width: 100%; }

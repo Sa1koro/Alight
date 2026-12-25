@@ -10,17 +10,22 @@
   import { api, type Month } from '$lib/api';
   import { filter, filterQuery, activeCount } from '$lib/filter.svelte';
   import { live } from '$lib/live.svelte';
-  import { openViewer } from '$lib/viewer-state.svelte';
+  import { openViewer, viewer } from '$lib/viewer-state.svelte';
   import { Selection } from '$lib/selection.svelte';
   import { ui, rowHeight, toast } from '$lib/ui.svelte';
   import { chrome, typing } from '$lib/chrome.svelte';
   import Gallery from '$lib/Gallery.svelte';
   import SelectionBar from '$lib/SelectionBar.svelte';
   import AssetMenu from '$lib/AssetMenu.svelte';
+  import MemoryStrip from '$lib/MemoryStrip.svelte';
   import ActiveFilters from '$lib/ActiveFilters.svelte';
   import ZoomIn from '@lucide/svelte/icons/zoom-in';
   import ZoomOut from '@lucide/svelte/icons/zoom-out';
   import HardDrive from '@lucide/svelte/icons/hard-drive';
+  import CalendarSearch from '@lucide/svelte/icons/calendar-search';
+  import Presentation from '@lucide/svelte/icons/presentation';
+  import JumpSheet from '$lib/JumpSheet.svelte';
+  import { playFilter } from '$lib/slideshow-state.svelte';
   import SearchX from '@lucide/svelte/icons/search-x';
 
   const query = $derived(filterQuery({ ...filter.f, dir: undefined }));
@@ -33,7 +38,7 @@
   let error = $state('');
   const selection = new Selection();
   let bar: SelectionBar | undefined = $state();
-  let sheet = $state<'tags' | 'album' | 'move' | 'more' | 'ai' | null>(null);
+  let sheet = $state<'tags' | 'album' | 'move' | 'more' | 'ai' | 'edit' | null>(null);
   let menu = $state<{ id: number; x: number; y: number } | null>(null);
   let scroller = $state<HTMLDivElement>();
   let gallery = $state<Gallery>();
@@ -188,8 +193,80 @@
   const allIds = $derived(sections.flatMap((s) => (s.items ?? []).map((a) => a.id)));
   const total = $derived(sections.reduce((n, s) => n + s.count, 0));
 
+  // ---- moving through time with the keyboard ----
+  let jumpOpen = $state(false);
+  let stepping = false;
+  /** 1 = down the page, to older days. */
+  async function stepDay(dir: 1 | -1) {
+    if (stepping) return;
+    stepping = true;
+    try {
+      // The next day may be in a month that is not loaded yet.
+      for (let i = 0; i < 3; i++) {
+        const r = gallery?.stepDay(dir);
+        if (typeof r !== 'number') break;
+        await need(r);
+        await tick();
+      }
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+    stepping = false;
+  }
+  function stepSection(dir: 1 | -1, unit: 4 | 7) {
+    const top = gallery?.topSection();
+    if (!top) return;
+    const key = (i: number) => sections[i]?.key.slice(0, unit);
+    const first = (i: number) => {
+      while (i > 0 && key(i - 1) === key(i)) i--;
+      return i;
+    };
+    let si = top.si;
+    if (dir > 0) {
+      while (si < sections.length && key(si) === key(top.si)) si++;
+    } else {
+      si = first(top.si);
+      if (si === top.si && top.atStart) si = first(Math.max(0, si - 1));
+    }
+    if (si < sections.length) gallery?.reveal({ si });
+  }
+  /** To a day, or to the closest one that has something. */
+  async function jumpNear(day: string) {
+    jumpOpen = false;
+    // Newest first: the first month that is not later, otherwise the oldest there is.
+    let si = sections.findIndex((s) => s.key !== 'unknown' && s.key <= day.slice(0, 7));
+    if (si < 0) si = sections.findLastIndex((s) => s.key !== 'unknown');
+    if (si < 0) return toast('时间轴上没有带日期的照片');
+    gallery?.reveal({ si });
+    if (day.length < 10) return;
+    try {
+      await need(si);
+    } catch (e) {
+      return toast(String(e), 'error');
+    }
+    await tick();
+    const at = (d: string) => +new Date(d + 'T00:00:00');
+    const days = [...new Set((sections[si]?.items ?? []).map((a) => a.taken?.slice(0, 10) ?? ''))].filter(Boolean);
+    const best = days.sort((a, b) => Math.abs(at(a) - at(day)) - Math.abs(at(b) - at(day)))[0];
+    if (!best) return;
+    gallery?.reveal({ si, day: best });
+    if (best !== day) toast(`${day} 没有照片，已跳到最近的 ${best}`);
+  }
+
   function onkey(e: KeyboardEvent) {
     if (typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (viewer.id !== null || sheet || menu || jumpOpen || chrome.helpOpen) return;
+    const k = e.key.toLowerCase();
+    const dir = e.shiftKey ? -1 : 1;
+    if (k === 'd') return void stepDay(dir);
+    if (k === 'm') return stepSection(dir, 7);
+    if (k === 'y') return stepSection(dir, 4);
+    if (k === 'g' && sections.length) {
+      e.preventDefault();
+      jumpOpen = true;
+      return;
+    }
+    if (k === 'p' && total) return playFilter();
     if (e.key === '+' || e.key === '=') rowHeight.set(rowHeight.get() * 1.2);
     else if (e.key === '-') rowHeight.set(rowHeight.get() / 1.2);
   }
@@ -233,10 +310,14 @@
     {#snippet header()}
       <div class="ghead">
         <div class="filters"><ActiveFilters albumName={chrome.albumName} /></div>
+        {#if ready && !activeCount()}<MemoryStrip dismissable />{/if}
         {#if !ui.compact && ready}
           <div class="summary">
             <span class="muted tnum">{total.toLocaleString()} 项</span>
             <span class="grow"></span>
+            <button class="icon" onclick={() => (jumpOpen = true)} title="跳到日期 (G)" aria-label="跳到日期"><CalendarSearch size={17} /></button>
+            <button class="icon" onclick={playFilter} title="把这里的照片播放成幻灯片 (P)" aria-label="播放幻灯片"><Presentation size={17} /></button>
+            <span class="gap"></span>
             <button class="icon" onclick={() => rowHeight.set(rowHeight.get() / 1.2)} title="缩小 (-)"><ZoomOut size={17} /></button>
             <input type="range" min="96" max="420" step="1" value={ui.rowDesktop} oninput={(e) => rowHeight.set(+e.currentTarget.value)} aria-label="缩略图大小" />
             <button class="icon" onclick={() => rowHeight.set(rowHeight.get() * 1.2)} title="放大 (+)"><ZoomIn size={17} /></button>
@@ -248,6 +329,8 @@
   </Gallery>
 {/if}
 
+{#if jumpOpen}<JumpSheet months={sections} at={sections[gallery?.topSection().si ?? 0]?.key} onjump={jumpNear} onclose={() => (jumpOpen = false)} />{/if}
+
 <SelectionBar bind:this={bar} bind:sheet {selection} all={allIds} />
 {#if menu}
   <AssetMenu
@@ -256,6 +339,8 @@
     onopen={(id) => openViewer(id, allIds)}
     onsheet={(s) => (sheet = s)}
     onfavorite={(on) => bar?.favorite(on)}
+    onhide={(on) => bar?.hide(on)}
+    ondelete={() => bar?.remove()} onturn={(by) => bar?.turn(by)} onplay={() => bar?.play()}
     onclose={() => (menu = null)}
   />
 {/if}
@@ -264,6 +349,7 @@
   .ghead { padding: 10px 76px 0 30px; }
   :global(.compact) .ghead { padding: 6px 12px 0; }
   .summary { display: flex; align-items: center; gap: 4px; margin-top: -2px; }
+  .summary .gap { width: 12px; }
   .summary input { width: 110px; accent-color: var(--accent); }
   .summary .icon { width: 30px; height: 30px; color: var(--muted); }
   .empty { max-width: 440px; margin: 14vh auto 0; padding: 0 24px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 4px; color: var(--muted); }

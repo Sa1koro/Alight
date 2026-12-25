@@ -2,27 +2,38 @@
   // Full-screen viewer.
   // Touch: swipe left/right to browse, swipe down to close, swipe up for info, pinch or double-tap to
   // zoom, tap to hide the controls. Mouse / keyboard: arrows, wheel zoom at the cursor, drag to pan,
-  // double-click for 100%, Z / X for the zoom modes, I / S / 0-5 / F / T / Esc.
+  // double-click for 100%, Z / X for the zoom modes, E / R for crop and turn, P for the slideshow,
+  // I / S / 0-5 / F / T / Esc.
   //
   // The picture is laid out from its pixel size rather than by CSS fitting, and zooming changes the
   // element's real size instead of a transform scale, so it stays sharp at any zoom in every browser.
   import { onDestroy, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
-  import { api, org, viewUrl, viewFullUrl, thumbUrl, fileUrl, fmtBytes, fmtDuration, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
-  import { viewer, closeViewer as close, leaveViewer as leave, step, neighbour } from './viewer-state.svelte';
+  import { api, org, ops, type OpView, viewUrl, viewFullUrl, faceUrl, type Face, thumbUrl, fileUrl, fmtBytes, fmtDuration, placePath, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
+  import { viewer, closeViewer as close, leaveViewer as leave, step, neighbour, dropCurrent, viewerList, show } from './viewer-state.svelte';
   import { filter } from './filter.svelte';
   import { chrome } from './chrome.svelte';
   import { live } from './live.svelte';
   import { ui, copyText, toast } from './ui.svelte';
+  import PictureEditor from './PictureEditor.svelte';
+  import { editedSize, type PictureEdit } from './crop';
+  import { playList } from './slideshow-state.svelte';
+  import { refreshStatus } from './server.svelte';
+  import OpDialog from './OpDialog.svelte';
   import MiniMap from './MiniMap.svelte';
   import TagSheet from './TagSheet.svelte';
   import AlbumSheet from './AlbumSheet.svelte';
+  import PersonSheet from './PersonSheet.svelte';
+  import EditSheet from './EditSheet.svelte';
   import Sheet from './Sheet.svelte';
   import X from '@lucide/svelte/icons/x';
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
   import ArrowUpRight from '@lucide/svelte/icons/arrow-up-right';
   import ChevronLeft from '@lucide/svelte/icons/chevron-left';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import Trash from '@lucide/svelte/icons/trash-2';
+  import Eye from '@lucide/svelte/icons/eye';
+  import EyeOff from '@lucide/svelte/icons/eye-off';
   import Heart from '@lucide/svelte/icons/heart';
   import Info from '@lucide/svelte/icons/info';
   import Star from '@lucide/svelte/icons/star';
@@ -33,10 +44,19 @@
   import FolderOpen from '@lucide/svelte/icons/folder-open';
   import MapPin from '@lucide/svelte/icons/map-pin';
   import Camera from '@lucide/svelte/icons/camera';
+  import PanoView from './PanoView.svelte';
+  import Rotate3d from '@lucide/svelte/icons/rotate-3d';
+  import Pencil from '@lucide/svelte/icons/pencil';
+  import CalendarClock from '@lucide/svelte/icons/calendar-clock';
   import Calendar from '@lucide/svelte/icons/calendar';
   import FileIcon from '@lucide/svelte/icons/file';
   import BookImage from '@lucide/svelte/icons/book-image';
   import Maximize from '@lucide/svelte/icons/maximize';
+  import Crop from '@lucide/svelte/icons/crop';
+  import RotateSquare from '@lucide/svelte/icons/rotate-cw-square';
+  import Presentation from '@lucide/svelte/icons/presentation';
+  import ImageDown from '@lucide/svelte/icons/image-down';
+  import ScanSearch from '@lucide/svelte/icons/scan-search';
   import Plus from '@lucide/svelte/icons/plus';
   import Minus from '@lucide/svelte/icons/minus';
   import Lock from '@lucide/svelte/icons/lock';
@@ -58,7 +78,8 @@
   let showRaw = $state<number | null>(null);
   let infoOpen = $state(!ui.compact && (localStorage.getItem('alight.viewerInfo') ?? 'true') === 'true');
   let chromeOn = $state(true);
-  let sheet = $state<'tags' | 'album' | 'more' | null>(null);
+  let textOpen = $state(false);
+  let sheet = $state<'tags' | 'album' | 'more' | 'edit' | null>(null);
   let notes = $state('');
   // Per picture: load state of the full image, and what we know about its shape so far.
   let fullOk = $state(false);
@@ -94,7 +115,44 @@
   const proxy = $derived(files.find((f) => f.role === 'proxy'));
   const isMotion = $derived(!!primary && ['video', 'insta_video', 'insta_proxy'].includes(primary.media_class));
   const offline = $derived(!!primary && !primary.online);
-  const zoomable = $derived(!isMotion && !offline && !error && !imgErr);
+
+  // ---- 360° ----
+  /** Flat view chosen for this photo, or the 360° view does not work for it. */
+  let flat = $state(false);
+  /** 360° view asked for although nothing in the file says so. */
+  let asPano = $state(false);
+  /** 360° video: join the full-size lens pictures instead of playing the camera's small preview. */
+  let sharp = $state(false);
+  let pano = $state<PanoView>();
+  function metaValue(name: string): unknown {
+    for (const f of files) for (const [k, v] of Object.entries(f.metadata ?? {})) if (k.endsWith(':' + name) || k === name) return v;
+    return null;
+  }
+  const is2to1 = $derived(!!a?.width && !!a?.height && Math.abs(a.width / a.height - 2) < 0.02);
+  const panoKind = $derived.by<'fisheye' | 'equirect' | null>(() => {
+    if (!primary || !a) return null;
+    if (primary.media_class.startsWith('insta_')) return 'fisheye';
+    if (is2to1 && String(metaValue('ProjectionType') ?? '').toLowerCase() === 'equirectangular') return 'equirect';
+    return null;
+  });
+  const maybePano = $derived(!panoKind && is2to1 && (a?.width ?? 0) >= 3000);
+  const panoOn = $derived(!offline && !error && !flat && (!!panoKind || asPano));
+  const lensPair = $derived(panoKind === 'fisheye' && isMotion && primary?.media_class === 'insta_video');
+  function togglePano() {
+    if (panoOn) {
+      flat = true;
+      asPano = false;
+    } else {
+      flat = false;
+      asPano = !panoKind;
+    }
+  }
+  function panoFailed(why: string) {
+    flat = true;
+    asPano = false;
+    if (why) toast(why, 'error');
+  }
+  const zoomable = $derived(!isMotion && !offline && !error && !imgErr && !panoOn);
 
   // Closing through browser Back also has to refresh a filtered list. A save can finish
   // after the viewer has closed, in which case there is no later close to wait for.
@@ -135,6 +193,42 @@
       toast(String(e), 'error');
     }
   }
+  let plan = $state<OpView | null>(null);
+  async function remove() {
+    if (!a || plan) return;
+    const cur = a.id;
+    sheet = null;
+    try {
+      const p = await ops.planDelete([cur]);
+      if (viewer.id === cur) plan = p;
+      else ops.discard(p.id).catch(() => {});
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+  }
+  function planClosed(changed: boolean) {
+    plan = null;
+    if (!changed) return;
+    saved();
+    // Undone in the same dialog: the photo is still there.
+    const cur = id;
+    api.asset(cur).then((d) => {
+      if (viewer.id === cur && !d.files.some((f) => f.state === 'present')) dropCurrent();
+    }, () => viewer.id === cur && dropCurrent());
+  }
+  async function hide(on: boolean) {
+    if (!a) return;
+    const cur = a.id;
+    sheet = null;
+    try {
+      await org.update([cur], { hidden: on });
+      saved();
+      toast(on ? '已隐藏，可以在「相册 → 已隐藏」里找到' : '已恢复显示');
+      if (viewer.id === cur) dropCurrent();
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+  }
   async function saveNotes() {
     if (!a || notes === (a.notes ?? '')) return;
     try {
@@ -151,6 +245,47 @@
     if (cur === null) return;
     const d = await api.asset(cur).catch(() => null);
     if (d && viewer.id === cur) detail = d;
+  }
+  // ---- turning and cropping (kept in the library, the file stays as it is) ----
+  let editing = $state(false);
+  const editable = $derived(!!a && ['photo', 'live'].includes(a.kind) && !isMotion && !offline && !error && !imgErr && !panoOn);
+  /** The picture looks different now: forget what was known about it and load it again. */
+  async function pictureChanged(cur: number) {
+    natOf.delete(cur);
+    if (viewer.id === cur) {
+      fullOk = false;
+      phSize = null;
+      hi = 'none';
+      playLive = false;
+      setView('fit', 1, { x: 0, y: 0 });
+      auto = true;
+    }
+    await reloadDetail();
+  }
+  let turning = false;
+  async function turn(by: 1 | 3) {
+    if (!a || !editable || turning) return;
+    const cur = a.id;
+    turning = true;
+    try {
+      await org.editPictures([cur], { turn: by });
+      await refreshStatus();
+      await pictureChanged(cur);
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+    turning = false;
+  }
+  function downloadEdited() {
+    const el = document.createElement('a');
+    el.href = viewFullUrl(id);
+    el.download = (primary?.name.replace(/\.[^.]+$/, '') ?? String(id)) + '-edited.jpg';
+    el.click();
+  }
+  function play() {
+    sheet = null;
+    videoEl?.pause();
+    playList(viewerList(), id, show);
   }
   function download(f: FileInfo) {
     const el = document.createElement('a');
@@ -180,10 +315,30 @@
     filter.f = { [key]: [value] };
     leave('/');
   }
+  function showPlace(level: 'city' | 'district') {
+    if (!a?.place) return;
+    filter.f = { place: [placePath(a.place, level)] };
+    leave('/');
+  }
   function showTag(t: { id: number }) {
     filter.f = { tag: [String(t.id)] };
     leave('/');
   }
+  function showPerson(p: number) {
+    filter.f = { person: [String(p)] };
+    leave('/');
+  }
+  function showSimilar() {
+    leave(`/search?similar=${id}`);
+  }
+  /** The face whose person is being corrected. */
+  let naming = $state<Face | null>(null);
+  /** The face pointed at in the panel, framed in the picture. */
+  let framed = $state<Face | null>(null);
+  $effect(() => {
+    viewer.id;
+    framed = null;
+  });
   function showAlbum(al: { id: number; name: string }) {
     chrome.albumName = al.name;
     filter.f = { album: String(al.id) };
@@ -202,7 +357,8 @@
   // Size from the index, turned the way the picture is displayed.
   const metaSize = $derived.by<Size | null>(() => {
     if (!a?.width || !a?.height) return null;
-    return a.orientation >= 5 && a.orientation <= 8 ? { w: a.height, h: a.width } : { w: a.width, h: a.height };
+    const s = a.orientation >= 5 && a.orientation <= 8 ? { w: a.height, h: a.width } : { w: a.width, h: a.height };
+    return editedSize(s, a.picture_edit as PictureEdit | null);
   });
   const fullSize = $derived(natOf.get(id) ?? null);
   const shape = $derived<Size | null>(isMotion ? (vidSize ?? metaSize) : (fullSize ?? metaSize ?? phSize));
@@ -427,8 +583,10 @@
   }
 
   // ---- video: originals the browser cannot play fall back to the server's converted stream ----
-  const motionFile = $derived(isMotion ? (proxy ?? primary) : undefined);
-  const level = $derived(vid.level ?? (motionFile?.playable === false && motionFile.stream_url ? 1 : 0));
+  const motionFile = $derived(isMotion ? (sharp ? primary : (proxy ?? primary)) : undefined);
+  /** The two lens pictures live in separate tracks or files: ask the server for both in one. */
+  const wantLenses = $derived(lensPair && panoOn && motionFile === primary);
+  const level = $derived(vid.level ?? (wantLenses ? 1 : motionFile?.playable === false && motionFile.stream_url ? 1 : 0));
   const useStream = $derived(level > 0 && !!motionFile?.stream_url);
   // Safari (and every browser on iOS) only plays a file it can request in ranges, which a stream that is
   // still being written is not: there the player waits for the finished conversion.
@@ -439,7 +597,7 @@
     if (!f) return '';
     if (!useStream) return fileUrl(f.id);
     if (waitingForFile) return '';
-    const q = [level === 2 ? 'force=1' : '', vid.n ? `r=${vid.n}` : ''].filter(Boolean).join('&');
+    const q = [wantLenses ? 'pano=1' : '', level === 2 ? 'force=1' : '', vid.n ? `r=${vid.n}` : ''].filter(Boolean).join('&');
     return f.stream_url! + (q ? `?${q}` : '');
   });
   async function videoError() {
@@ -469,6 +627,10 @@
     // Sound but no picture: the browser lacks the video codec and plays the audio track alone.
     else if (isFinite(v.duration) && v.duration > 0) videoError();
   }
+  function toggleSharp() {
+    sharp = !sharp;
+    vid = { ...VID0 };
+  }
   function retryVideo() {
     vid = { level: 2, failed: false, n: vid.n + 1, status: null, ready: false };
   }
@@ -489,6 +651,7 @@
   $effect(() => {
     const url = useStream && !vid.failed ? motionFile?.stream_url : null;
     const force = level === 2;
+    const both = wantLenses;
     vid.n;
     if (!url) return;
     let alive = true;
@@ -498,7 +661,7 @@
     const tick = async () => {
       try {
         // start=1 also begins the conversion, which a browser that waits for the whole file needs.
-        const st = await api.streamStatus(url, { force, start: wholeFileOnly });
+        const st = await api.streamStatus(url, { force, pano: both, start: wholeFileOnly });
         if (!alive) return;
         vid.status = st;
         if (st.state === 'running' || st.state === 'none') {
@@ -755,9 +918,10 @@
 
   function onkey(e: KeyboardEvent) {
     const t = e.target as HTMLElement;
-    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || sheet) return;
+    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || sheet || plan || naming) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (panoOn && pano?.key(k)) return e.preventDefault();
     const { my } = limits(target.s);
     const pageY = stageH * 0.85;
     if (k === 'Escape') {
@@ -783,6 +947,11 @@
     else if (k === '+' || k === '=') zoomAt(target.s * 1.4, 0, 0, 160);
     else if (k === '-') zoomAt(target.s / 1.4, 0, 0, 160);
     else if (k === 't') sheet = 'tags';
+    else if (k === 'e' && editable) editing = true;
+    else if (k === 'r' && editable) turn(e.shiftKey ? 3 : 1);
+    else if (k === 'p') play();
+    else if (k === 'Delete') remove();
+    else if (k === 'h') hide(!a?.hidden);
     else return;
     e.preventDefault();
   }
@@ -800,7 +969,11 @@
     untrack(() => {
       detail = null;
       error = '';
+      editing = false;
       playLive = false;
+      flat = false;
+      asPano = false;
+      sharp = false;
       showRaw = null;
       fullOk = false;
       fade = false;
@@ -944,12 +1117,19 @@
               <div class="badge glass"><LoaderCircle size={14} class="spin" />正在转码{streamPct !== null ? ` ${streamPct}%` : ''}，这个浏览器要等转完才能播放</div>
             {:else}
               <!-- svelte-ignore a11y_media_has_caption -->
-              <video class="media" bind:this={videoEl} style={boxStyle} src={videoSrc} controls autoplay playsinline poster={thumbUrl(id)}
+              <video class="media" class:under={panoOn} bind:this={videoEl} style={boxStyle} src={videoSrc} controls={!panoOn} autoplay playsinline poster={thumbUrl(id)}
                 onloadedmetadata={videoMeta} onerror={videoError}></video>
+              {#if panoOn && videoEl}
+                {#key videoSrc}
+                  <PanoView bind:this={pano} kind={panoKind ?? 'equirect'} video={videoEl} calibration={metaValue('Parameters')} camera={a?.model ?? ''} ontap={() => ui.touch && (chromeOn = !chromeOn)} onfail={panoFailed} />
+                {/key}
+              {/if}
               {#if useStream && vid.status?.state === 'running'}
                 <div class="badge glass"><LoaderCircle size={14} class="spin" />正在转码{streamPct !== null ? ` ${streamPct}%` : ''}，完成前不能拖动进度</div>
               {/if}
             {/if}
+          {:else if panoOn && primary}
+            <PanoView bind:this={pano} kind={panoKind ?? 'equirect'} src={primary.ext === 'insp' ? fileUrl(primary.id) : viewUrl(id)} calibration={metaValue('Parameters')} camera={a?.model ?? ''} ontap={() => ui.touch && (chromeOn = !chromeOn)} onfail={panoFailed} />
           {:else}
             <div class="media" style={boxStyle}>
               {#if !fullOk && !phErr}
@@ -960,6 +1140,10 @@
                 <video src={liveSrc} autoplay playsinline onended={() => (playLive = false)} onerror={liveError}></video>
               {:else if !imgErr}
                 <img class="full" class:ok={fullOk} class:fade src={src} alt={primary?.name ?? ''} draggable="false" onload={fullLoaded} onerror={() => (imgErr = true)} />
+                {#if framed}
+                  {@const [x0, y0, x1, y1] = framed.rect}
+                  <span class="frame" style:left="{x0 * 100}%" style:top="{y0 * 100}%" style:width="{(x1 - x0) * 100}%" style:height="{(y1 - y0) * 100}%"></span>
+                {/if}
               {/if}
             </div>
             {#if imgErr}
@@ -979,7 +1163,8 @@
       {#if nextId !== null}{@render side(nextId, 1)}{/if}
     </div>
 
-    {#if !ui.compact}
+    <!-- Inside a 360° picture a swipe turns the view, so phones get the arrows too. -->
+    {#if !ui.compact || (panoOn && chromeOn)}
       {#if prevId !== null}<button class="nav prev" onclick={() => go(-1)} title="上一张 (←)"><ChevronLeft size={28} /></button>{/if}
       {#if nextId !== null}<button class="nav next" onclick={() => go(1)} title="下一张 (→)"><ChevronRight size={28} /></button>{/if}
     {/if}
@@ -1018,6 +1203,12 @@
       {/if}
     </div>
     <span class="grow"></span>
+    {#if panoKind || maybePano}
+      {#if lensPair && proxy && panoOn}
+        <button class="livebtn" class:on={sharp} onclick={toggleSharp} title="相机自带的预览视频打开快但不清晰；高清要先把两个镜头的原画拼到一起">高清</button>
+      {/if}
+      <button class="livebtn" class:on={panoOn} onclick={togglePano} title={panoOn ? '改看平面画面' : '360° 环视'}><Rotate3d size={14} />360°</button>
+    {/if}
     {#if liveVideo && primary?.online}
       <button class="livebtn" class:on={playLive}
         onpointerenter={(e) => e.pointerType === 'mouse' && (playLive = true)}
@@ -1028,6 +1219,8 @@
       {#if a}
         <button class="icon" class:fav={a.favorite} onclick={() => setFavorite(!a.favorite)} title="收藏 (S)"><Heart size={20} fill={a.favorite ? 'currentColor' : 'none'} /></button>
         <button class="icon" onclick={() => (sheet = 'tags')} title="标签 (T)"><Tag size={19} /></button>
+        <button class="icon" onclick={() => (editing = true)} disabled={!editable} title="旋转和裁剪 (E)"><Crop size={18} /></button>
+        <button class="icon" onclick={remove} title="删除：移进隔离区，可以撤销 (Del)"><Trash size={19} /></button>
       {/if}
       <button class="icon" class:on={infoOpen} onclick={toggleInfo} title="信息 (I)"><Info size={20} /></button>
       <button class="icon" onclick={() => document.documentElement.requestFullscreen?.()} title="全屏 (F)"><Maximize size={18} /></button>
@@ -1043,6 +1236,7 @@
       <button onclick={() => (sheet = 'tags')}><Tag size={22} /><span>标签</span></button>
       <button onclick={() => (sheet = 'album')}><BookImage size={22} /><span>相册</span></button>
       <button onclick={() => (infoOpen = true)}><Info size={22} /><span>信息</span></button>
+      <button onclick={remove}><Trash size={22} /><span>删除</span></button>
     </footer>
   {/if}
 
@@ -1073,14 +1267,30 @@
           </div>
         {/if}
 
+        {#if a.smart?.faces.length}
+          <div class="faces">
+            {#each a.smart.faces as f (f.id)}
+              <div class="face" role="group" onpointerenter={(e) => e.pointerType === 'mouse' && (framed = f)} onpointerleave={() => (framed = null)}>
+                <button class="who" onclick={() => (f.person ? showPerson(f.person) : (naming = f))} title={f.person ? '查看有这个人的所有照片' : '这是谁？'}>
+                  <img src={faceUrl(f.id)} alt="" />
+                </button>
+                <button class="name" class:muted={!f.name} onclick={() => (naming = f)} title="改名字，或者改成别人">{f.name || (f.person ? '添加名字' : '这是谁？')}</button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+        {#if a.smart?.similar}
+          <div class="tags"><button class="chip" onclick={showSimilar}><ScanSearch size={13} />找相似的照片</button></div>
+        {/if}
+
         <ul class="facts">
           <li>
             <Calendar size={18} />
             <div>
               {#if day}
-                <div><button class="jump" onclick={showDay} title="跳到时间轴上的这一天">{fmtTaken(a.taken_at_local)}<ArrowUpRight size={13} /></button> <span class="clock">{fmtClock(a.taken_at_local, a.tz_offset_min)}</span></div>
+                <div><button class="jump" onclick={showDay} title="跳到时间轴上的这一天">{fmtTaken(a.taken_at_local)}<ArrowUpRight size={13} /></button> <span class="clock">{fmtClock(a.taken_at_local, a.tz_offset_min)}</span>{@render pencil('修改拍摄时间')}</div>
               {:else}
-                <div>时间未知</div>
+                <div>时间未知{@render pencil('设置拍摄时间')}</div>
               {/if}
               <div class="muted small" class:warn={a.date_confidence === 0}>来源：{dateSourceLabel[a.date_source] ?? a.date_source ?? '无'}</div>
             </div>
@@ -1105,6 +1315,7 @@
               <div>
                 <div class="name">{primary.name}</div>
                 <div class="muted small">{fileFacts}</div>
+                {#if a.picture_edit}<div class="muted small">旋转或裁剪过 <button class="jump" onclick={() => (editing = true)} disabled={!editable}>查看或恢复</button></div>{/if}
               </div>
             </li>
           {/if}
@@ -1112,11 +1323,27 @@
             <li>
               <MapPin size={18} />
               <div>
-                <button class="jump" onclick={showMap} title="在地图上查看这一带的照片">{gps.lat.toFixed(5)}, {gps.lon.toFixed(5)}<ArrowUpRight size={13} /></button>
+                {#if a.place}
+                  <div>
+                    {#if a.place.city}<button class="jump" onclick={() => showPlace('city')} title="查看在{a.place.city}拍的所有照片">{a.place.city}<ArrowUpRight size={13} /></button>{/if}
+                    {#if a.place.district}{' '}<button class="jump" onclick={() => showPlace('district')} title="查看在{a.place.district}拍的所有照片">{a.place.district}<ArrowUpRight size={13} /></button>{/if}
+                  </div>
+                  <div class="muted small">{[a.place.state, a.place.country].filter(Boolean).join('，')}</div>
+                {/if}
+                <button class="jump" class:muted={a.place} class:small={a.place} onclick={showMap} title="在地图上查看这一带的照片">{gps.lat.toFixed(5)}, {gps.lon.toFixed(5)}<ArrowUpRight size={13} /></button>
+                {@render pencil('修改位置')}
+                {#if a.edited?.location}<div class="muted small">位置来源：手动修改</div>{/if}
               </div>
             </li>
+          {:else}
+            <li><MapPin size={18} /><div><button class="jump muted" onclick={() => (sheet = 'edit')}>添加位置</button></div></li>
           {/if}
         </ul>
+        {#if a.smart?.text}
+          <h4 class="texthead">图中文字<button class="link" onclick={() => copyText(a.smart.text, '文字')}><Copy size={13} />复制</button></h4>
+          <div class="ocr" class:open={textOpen}>{a.smart.text}</div>
+          {#if a.smart.text.split('\n').length > 6 || a.smart.text.length > 200}<button class="link small" onclick={() => (textOpen = !textOpen)}>{textOpen ? '收起' : '显示全部'}</button>{/if}
+        {/if}
       {/if}
 
       <!-- Outside the block above, which is rebuilt for every photo: the map is kept and only moves. -->
@@ -1155,10 +1382,23 @@
   {/if}
 </div>
 
+{#snippet pencil(label: string)}
+  <button class="pen" onclick={() => (sheet = 'edit')} title={label} aria-label={label}><Pencil size={13} /></button>
+{/snippet}
+
+{#if editing && a}
+  <PictureEditor id={a.id} edit={a.picture_edit as PictureEdit | null} onclose={(c) => ((editing = false), c && pictureChanged(id))} />
+{/if}
+{#if plan}<OpDialog {plan} onclose={planClosed} />{/if}
+{#if naming}
+  <PersonSheet face={naming} onclose={(c) => ((naming = null), c && reloadDetail())} />
+{/if}
 {#if sheet === 'tags' && a}
   <TagSheet ids={[a.id]} current={a.tags ?? []} onclose={(c) => ((sheet = null), c && reloadDetail())} />
 {:else if sheet === 'album' && a}
   <AlbumSheet ids={[a.id]} onclose={(c) => ((sheet = null), c && reloadDetail())} />
+{:else if sheet === 'edit' && a}
+  <EditSheet ids={[a.id]} onclose={(c) => ((sheet = null), c && (saved(), reloadDetail()))} />
 {:else if sheet === 'more'}
   <Sheet title="更多" onclose={() => (sheet = null)} width={420}>
     <div class="menu">
@@ -1169,6 +1409,12 @@
           <button class:on={mode === 'one'} disabled={!s100} onclick={() => ((sheet = null), setMode('one'))}>100%</button>
         </div>
       {/if}
+      <button onclick={play}><Presentation size={18} />从这里开始播放幻灯片</button>
+      {#if editable}
+        <button onclick={() => ((sheet = null), (editing = true))}><Crop size={18} />旋转和裁剪…</button>
+        <button onclick={() => ((sheet = null), turn(1))}><RotateSquare size={18} />向右转 90°</button>
+      {/if}
+      {#if a?.picture_edit && editable}<button onclick={() => ((sheet = null), downloadEdited())}><ImageDown size={18} />下载修改后的图片</button>{/if}
       {#if primary}
         <button onclick={() => ((sheet = null), download(primary))}><Download size={18} />下载原文件</button>
         <button onclick={() => ((sheet = null), copyText(primary.path, '路径'))}><Copy size={18} />复制文件路径</button>
@@ -1176,7 +1422,9 @@
       {/if}
       {#if day}<button onclick={() => ((sheet = null), showDay())}><Calendar size={18} />在时间轴上看这一天</button>{/if}
       {#if gps}<button onclick={() => ((sheet = null), showMap())}><MapPin size={18} />在地图上查看</button>{/if}
+      <button onclick={() => (sheet = 'edit')}><CalendarClock size={18} />修改时间和位置…</button>
       <button onclick={() => (sheet = 'album')}><BookImage size={18} />加入相册…</button>
+      {#if a}<button onclick={() => hide(!a.hidden)}>{#if a.hidden}<Eye size={18} />恢复显示{:else}<EyeOff size={18} />隐藏（不再出现在时间轴、地图和搜索里）{/if}</button>{/if}
     </div>
   </Sheet>
 {/if}
@@ -1197,6 +1445,8 @@
   .media img.full { opacity: 0; }
   .media img.full.fade { transition: opacity .2s; }
   .media img.full.ok { opacity: 1; }
+  /* Still playing, only not visible: the 360° view draws its frames. */
+  video.media.under { opacity: 0; pointer-events: none; }
   video.media { object-fit: contain; background: #000; }
   .stage.pannable { cursor: grab; }
   .stage.grabbing { cursor: grabbing; }
@@ -1273,6 +1523,17 @@
   .notes:hover { border-color: var(--line); }
   .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
   .tags .chip { height: 26px; font-size: 12px; padding: 0 10px; gap: 4px; }
+  .frame { position: absolute; border: 2px solid #fff; border-radius: 8px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .5), inset 0 0 0 1px rgba(0, 0, 0, .3); pointer-events: none; z-index: 2; }
+  .faces { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+  .face { width: 60px; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .who { padding: 0; border: 0; border-radius: 50%; background: var(--panel-2); width: 52px; height: 52px; overflow: hidden; }
+  .who img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .face .name { display: block; max-width: 100%; padding: 0 2px; border: 0; background: none; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+  .face .name:hover { background: none; color: var(--accent); }
+  .texthead { display: flex; align-items: center; justify-content: space-between; }
+  .texthead .link { font-size: 12.5px; gap: 4px; padding: 0; font-weight: 400; }
+  .ocr { white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.6; user-select: text; max-height: 9.6em; overflow: hidden; }
+  .ocr.open { max-height: none; }
   .facts { list-style: none; padding: 0; margin: 16px 0 0; display: flex; flex-direction: column; gap: 16px; }
   .facts li { display: flex; gap: 14px; align-items: flex-start; }
   .facts li > :global(svg) { color: var(--muted); flex: none; margin-top: 2px; }
@@ -1281,6 +1542,9 @@
   /* Facts that lead somewhere (that day, same camera, the place): quiet dotted underline, accent on hover. */
   .jump { display: inline; background: none; border: 0; border-radius: 4px; padding: 0; color: inherit; font-size: inherit; text-align: left; white-space: normal;
     text-decoration: underline dotted var(--faint); text-underline-offset: 4px; }
+  .pen { display: inline-flex; width: 24px; height: 24px; padding: 0; margin: -5px 0 -5px 4px; border: 0; background: none; color: var(--muted); vertical-align: middle; }
+  .pen:hover { color: var(--accent); }
+  :global(.compact) .pen { width: 36px; height: 36px; margin: -10px 0 -10px 4px; }
   .jump.muted { color: var(--muted); }
   .jump:hover:not(:disabled) { background: none; color: var(--accent); text-decoration-style: solid; text-decoration-color: currentColor; }
   .jump:active:not(:disabled) { transform: none; }

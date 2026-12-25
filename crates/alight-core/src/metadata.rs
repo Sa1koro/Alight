@@ -42,6 +42,7 @@ const INDEX_TAGS: &[&str] = &[
     "MicroVideo",
     "FileType",
     "MIMEType",
+    "ProjectionType",
 ];
 
 pub struct ExifTool {
@@ -280,6 +281,8 @@ pub struct Extracted {
     pub focal_mm: Option<f64>,
     pub focal_35mm: Option<f64>,
     pub software: Option<String>,
+    /// A whole sphere on one 2:1 picture. Partial panoramas from phones carry the same tag.
+    pub equirect: bool,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -364,6 +367,8 @@ impl Extracted {
             focal_mm: f(v, "FocalLength").filter(|x| *x > 0.0),
             focal_35mm: f(v, "FocalLengthIn35mmFormat").filter(|x| *x > 0.0),
             software: s(v, "Software"),
+            equirect: s(v, "ProjectionType").is_some_and(|p| p.eq_ignore_ascii_case("equirectangular"))
+                && matches!((width, height), (Some(w), Some(h)) if (w - 2 * h).abs() * 50 <= w),
         }
     }
 }
@@ -401,6 +406,11 @@ mod tests {
         assert_eq!(e.duration_ms, Some(2500));
         let none = Extracted::from_numeric(&serde_json::json!({"GPSLatitude": 0, "GPSLongitude": 0}));
         assert_eq!(none.latitude, None);
+        let sphere = |w: i64, h: i64| {
+            let v = serde_json::json!({"ProjectionType": "equirectangular", "ImageWidth": w, "ImageHeight": h});
+            Extracted::from_numeric(&v).equirect
+        };
+        assert!(sphere(6080, 3040) && !sphere(9000, 2000));
         let partial = Extracted::from_numeric(&serde_json::json!({"GPSLatitude": 10.0}));
         assert_eq!(partial.latitude, None);
     }

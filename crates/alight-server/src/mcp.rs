@@ -173,7 +173,7 @@ fn tools(s: &Settings) -> Vec<Value> {
                 "to": { "type": "string", "description": "YYYY, YYYY-MM or YYYY-MM-DD, inclusive" },
                 "kind": { "type": "string", "enum": ["photo", "video", "live", "pano360"] },
                 "camera": { "type": "string", "description": "part of the camera make/model, e.g. iPhone, R5, Insta360" },
-                "text": { "type": "string", "description": "text in file or folder names" },
+                "text": { "type": "string", "description": "words that must all occur in the place name (e.g. 杭州), tags, albums, notes, camera, file or folder names" },
                 "tag": { "type": "string" },
                 "album": { "type": "string" },
                 "favorite": { "type": "boolean" },

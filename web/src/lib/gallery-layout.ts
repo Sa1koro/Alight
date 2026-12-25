@@ -9,6 +9,8 @@ export type Section = {
   count: number;
   /** null = not loaded yet; rendered as a placeholder of estimated height. */
   items: TimelineAsset[] | null;
+  /** Goes on from the section above: no header of its own. */
+  cont?: boolean;
 };
 
 export type PlacedTile = { a: TimelineAsset; x: number; y: number; w: number; h: number; i: number };
@@ -71,11 +73,11 @@ function dayKey(a: TimelineAsset) {
   return a.taken?.slice(0, 10) ?? '';
 }
 
-export function estimateHeight(count: number, o: LayoutOpts) {
+export function estimateHeight(count: number, o: LayoutOpts, header = o.sectionHeader) {
   const perRow = Math.max(1, o.width / (o.rowH * 1.25));
   const rows = Math.ceil(count / perRow);
   const days = o.groupByDay ? Math.min(rows, Math.ceil(count / 12)) : 0;
-  return (o.sectionHeader ? o.sectionH : 0) + rows * (o.rowH + o.gap) + days * o.dayH;
+  return (header ? o.sectionH : 0) + rows * (o.rowH + o.gap) + days * o.dayH;
 }
 
 export function layout(sections: Section[], o: LayoutOpts): Layout {
@@ -91,13 +93,13 @@ export function layout(sections: Section[], o: LayoutOpts): Layout {
     secTop.push(y);
     const start = y;
     if (!s.items) {
-      const h = estimateHeight(s.count, o);
+      const h = estimateHeight(s.count, o, o.sectionHeader && !s.cont);
       blocks.push({ kind: 'placeholder', si, top: y, h });
       y += h;
       secH.push(h);
       return;
     }
-    if (o.sectionHeader) {
+    if (o.sectionHeader && !s.cont) {
       blocks.push({ kind: 'section', si, top: y, h: o.sectionH, ids: s.items.map((a) => a.id) });
       y += o.sectionH;
     }

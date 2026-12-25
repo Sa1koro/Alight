@@ -5,6 +5,8 @@
   import { onMount } from 'svelte';
   import Viewer from '$lib/Viewer.svelte';
   import { viewer } from '$lib/viewer-state.svelte';
+  import Slideshow from '$lib/Slideshow.svelte';
+  import { slideshow } from '$lib/slideshow-state.svelte';
   import { server, watchStatus, stageName } from '$lib/server.svelte';
   import { nav, isActive } from '$lib/nav';
   import { ui, initUi, setTheme, toasts, save } from '$lib/ui.svelte';
@@ -37,24 +39,50 @@
     if (!page.state.viewer && viewer.id !== null) viewer.id = null;
   });
 
+  $effect(() => {
+    if (!page.state.slideshow && slideshow.show) slideshow.show = null;
+  });
+
   const path = $derived(page.url.pathname);
-  const filterable = $derived(path === '/' || path === '/map' || path === '/folders');
+  const filterable = $derived(path === '/' || path === '/map' || path === '/folders' || path === '/search');
+  /** Here the box describes the picture instead of filtering by words. */
+  const describing = $derived(path === '/search');
   const current = $derived(nav.find((n) => isActive(n.href, path)));
   const running = $derived(!!status?.progress.running);
   const pct = $derived(status && status.progress.total ? Math.min(100, (status.progress.done / status.progress.total) * 100) : null);
 
   // Search box: shared filter text, applied after a short pause.
-  let q = $state(filter.f.q ?? '');
+  let q = $state('');
   let qTimer: ReturnType<typeof setTimeout>;
   $effect(() => {
     // Keep the box in sync when the chip is cleared elsewhere.
-    const fq = filter.f.q ?? '';
+    const fq = describing ? (page.url.searchParams.get('text') ?? '') : (filter.f.q ?? '');
     if (fq !== q.trim() && document.activeElement !== searchEl) q = fq;
   });
   function onSearch() {
     clearTimeout(qTimer);
+    if (describing) return;
     qTimer = setTimeout(() => (filter.f = { ...filter.f, q: q.trim() || undefined }), 300);
   }
+  /** Enter: look for pictures that match the description. The words stop being a filter then. */
+  function describe(e?: KeyboardEvent) {
+    if (e && (e.key !== 'Enter' || e.isComposing)) return;
+    const text = q.trim();
+    if (!text) {
+      if (describing) goto('/search', { keepFocus: true });
+      return;
+    }
+    clearTimeout(qTimer);
+    if (filter.f.q) filter.f = { ...filter.f, q: undefined };
+    if (ui.compact) searchEl?.blur();
+    goto(`/search?text=${encodeURIComponent(text)}`, { keepFocus: !ui.compact });
+  }
+  function clearSearch() {
+    q = '';
+    if (describing) goto('/search', { keepFocus: true });
+    else onSearch();
+  }
+  const placeholder = $derived(describing ? '描述画面，例如：海边的狗' : '搜索地点、人物、标签、备注、图中文字或文件名');
   let searchEl = $state<HTMLInputElement>();
   let searchOpen = $state(false); // phone: the top bar turns into a search field
   $effect(() => {
@@ -65,7 +93,7 @@
   });
   function closeSearch() {
     searchOpen = false;
-    if (q) {
+    if (q && !describing) {
       q = '';
       filter.f = { ...filter.f, q: undefined };
     }
@@ -158,7 +186,8 @@
       <header class="top">
         {#if searchOpen}
           <button class="icon" onclick={closeSearch} aria-label="返回"><ArrowLeft size={20} /></button>
-          <input class="msearch" type="search" placeholder="搜索文件名或路径" bind:this={searchEl} bind:value={q} oninput={onSearch} enterkeyhint="search" />
+          <input class="msearch" type="search" {placeholder} bind:this={searchEl} bind:value={q} oninput={onSearch} onkeydown={describe} enterkeyhint="search" />
+          {#if q.trim() && !describing}<button class="desc" onclick={() => describe()}>找画面</button>{/if}
         {:else}
           <h1 class="title">{path === '/' ? '栖光' : (current?.label ?? '栖光')}</h1>
           {#if running}
@@ -178,8 +207,10 @@
       <header class="top">
         <label class="search">
           <Search size={17} />
-          <input type="search" placeholder="搜索文件名或路径" bind:this={searchEl} bind:value={q} oninput={onSearch} />
-          {#if q}<button class="icon clear" onclick={() => ((q = ''), onSearch())} aria-label="清除"><X size={15} /></button>{:else}<kbd>/</kbd>{/if}
+          <input type="search" {placeholder} bind:this={searchEl} bind:value={q} oninput={onSearch} onkeydown={describe} />
+          {#if q}
+            {#if !describing}<button class="desc" onclick={() => describe()} title="按画面内容搜索（智能搜索）">找画面 <kbd>↵</kbd></button>{/if}
+            <button class="icon clear" onclick={clearSearch} aria-label="清除"><X size={15} /></button>{:else}<kbd>/</kbd>{/if}
         </label>
         <button class="fbtn" class:on={activeCount() > 0 || chrome.filterOpen} onclick={() => (chrome.filterOpen = !chrome.filterOpen)}>
           <SlidersHorizontal size={16} /> 筛选{#if activeCount()}<span class="count">{activeCount()}</span>{/if}
@@ -257,16 +288,22 @@
       <section>
         <h3>键盘与鼠标</h3>
         <dl>
-          <dt><kbd>/</kbd> <kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>搜索</dd>
+          <dt><kbd>/</kbd> <kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>搜索；输入后按 <kbd>Enter</kbd> 按画面内容找照片</dd>
           <dt><kbd>F</kbd></dt><dd>打开 / 关闭筛选</dd>
           <dt><kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>9</kbd></dt><dd>切换页面</dd>
           <dt><kbd>Ctrl</kbd>+滚轮 · <kbd>+</kbd> <kbd>-</kbd></dt><dd>放大 / 缩小缩略图</dd>
+          <dt><kbd>D</kbd> · <kbd>M</kbd> · <kbd>Y</kbd></dt><dd>时间轴：跳到前一天 · 前一个月 · 前一年，加 <kbd>Shift</kbd> 往回跳</dd>
+          <dt><kbd>G</kbd></dt><dd>时间轴：跳到指定日期</dd>
+          <dt><kbd>P</kbd></dt><dd>播放幻灯片（时间轴和查看器）</dd>
           <dt>拖动空白处</dt><dd>框选</dd>
           <dt><kbd>Ctrl</kbd>/<kbd>Shift</kbd>+点击</dt><dd>多选 / 连续选择</dd>
           <dt><kbd>Ctrl</kbd>+<kbd>A</kbd> · <kbd>Esc</kbd></dt><dd>全选已加载 / 取消选择</dd>
+          <dt><kbd>Del</kbd></dt><dd>删除选中的照片（先列清单，确认后移进隔离区）</dd>
           <dt>右键</dt><dd>更多操作</dd>
           <dt><kbd>←</kbd> <kbd>→</kbd> · <kbd>Esc</kbd></dt><dd>查看器里切换 / 关闭</dd>
           <dt><kbd>I</kbd> · <kbd>S</kbd> · <kbd>0</kbd>-<kbd>5</kbd></dt><dd>查看器：信息面板 · 收藏 · 评分</dd>
+          <dt><kbd>T</kbd> · <kbd>H</kbd> · <kbd>Del</kbd></dt><dd>查看器：标签 · 隐藏 · 删除</dd>
+          <dt><kbd>E</kbd> · <kbd>R</kbd> <kbd>Shift</kbd>+<kbd>R</kbd></dt><dd>查看器：旋转和裁剪 · 向右 / 向左转 90°</dd>
           <dt>滚轮 · 双击</dt><dd>查看器：以指针为中心缩放 · 在完整显示和 100% 之间切换</dd>
           <dt><kbd>Z</kbd> · <kbd>X</kbd> · <kbd>+</kbd> <kbd>-</kbd></dt><dd>查看器：适应 ↔ 100% · 填满 · 放大 / 缩小</dd>
           <dt>按住拖动 · <kbd>空格</kbd> <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>查看器：放大后移动画面 · 上下翻看长图</dd>
@@ -293,6 +330,7 @@
   {/each}
 </div>
 
+{#if slideshow.show}<Slideshow show={slideshow.show} />{/if}
 {#if viewer.id !== null}
   <Viewer />
 {/if}
@@ -311,6 +349,7 @@
   nav { display: flex; flex-direction: column; gap: 2px; }
   .side nav a { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 12px; border-radius: 10px; color: var(--muted);
     white-space: nowrap; transition: background .15s, color .15s; font-weight: 500; }
+  .desc { flex: none; height: 26px; padding: 0 8px 0 10px; font-size: 12.5px; border-radius: 8px; color: var(--accent); background: var(--accent-soft); border: 0; }
   .side nav a:hover { background: var(--panel); color: var(--text); }
   .side nav a.active { background: var(--accent-soft); color: var(--accent); }
   .sep { height: 1px; background: var(--line); margin: 10px 8px; }
