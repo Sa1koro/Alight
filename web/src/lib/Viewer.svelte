@@ -38,6 +38,8 @@
   import FolderOpen from '@lucide/svelte/icons/folder-open';
   import MapPin from '@lucide/svelte/icons/map-pin';
   import Camera from '@lucide/svelte/icons/camera';
+  import PanoView from './PanoView.svelte';
+  import Rotate3d from '@lucide/svelte/icons/rotate-3d';
   import Pencil from '@lucide/svelte/icons/pencil';
   import CalendarClock from '@lucide/svelte/icons/calendar-clock';
   import Calendar from '@lucide/svelte/icons/calendar';
@@ -101,7 +103,44 @@
   const proxy = $derived(files.find((f) => f.role === 'proxy'));
   const isMotion = $derived(!!primary && ['video', 'insta_video', 'insta_proxy'].includes(primary.media_class));
   const offline = $derived(!!primary && !primary.online);
-  const zoomable = $derived(!isMotion && !offline && !error && !imgErr);
+
+  // ---- 360° ----
+  /** Flat view chosen for this photo, or the 360° view does not work for it. */
+  let flat = $state(false);
+  /** 360° view asked for although nothing in the file says so. */
+  let asPano = $state(false);
+  /** 360° video: join the full-size lens pictures instead of playing the camera's small preview. */
+  let sharp = $state(false);
+  let pano = $state<PanoView>();
+  function metaValue(name: string): unknown {
+    for (const f of files) for (const [k, v] of Object.entries(f.metadata ?? {})) if (k.endsWith(':' + name) || k === name) return v;
+    return null;
+  }
+  const is2to1 = $derived(!!a?.width && !!a?.height && Math.abs(a.width / a.height - 2) < 0.02);
+  const panoKind = $derived.by<'fisheye' | 'equirect' | null>(() => {
+    if (!primary || !a) return null;
+    if (primary.media_class.startsWith('insta_')) return 'fisheye';
+    if (is2to1 && String(metaValue('ProjectionType') ?? '').toLowerCase() === 'equirectangular') return 'equirect';
+    return null;
+  });
+  const maybePano = $derived(!panoKind && is2to1 && (a?.width ?? 0) >= 3000);
+  const panoOn = $derived(!offline && !error && !flat && (!!panoKind || asPano));
+  const lensPair = $derived(panoKind === 'fisheye' && isMotion && primary?.media_class === 'insta_video');
+  function togglePano() {
+    if (panoOn) {
+      flat = true;
+      asPano = false;
+    } else {
+      flat = false;
+      asPano = !panoKind;
+    }
+  }
+  function panoFailed(why: string) {
+    flat = true;
+    asPano = false;
+    if (why) toast(why, 'error');
+  }
+  const zoomable = $derived(!isMotion && !offline && !error && !imgErr && !panoOn);
 
   // Closing through browser Back also has to refresh a filtered list. A save can finish
   // after the viewer has closed, in which case there is no later close to wait for.
@@ -475,8 +514,10 @@
   }
 
   // ---- video: originals the browser cannot play fall back to the server's converted stream ----
-  const motionFile = $derived(isMotion ? (proxy ?? primary) : undefined);
-  const level = $derived(vid.level ?? (motionFile?.playable === false && motionFile.stream_url ? 1 : 0));
+  const motionFile = $derived(isMotion ? (sharp ? primary : (proxy ?? primary)) : undefined);
+  /** The two lens pictures live in separate tracks or files: ask the server for both in one. */
+  const wantLenses = $derived(lensPair && panoOn && motionFile === primary);
+  const level = $derived(vid.level ?? (wantLenses ? 1 : motionFile?.playable === false && motionFile.stream_url ? 1 : 0));
   const useStream = $derived(level > 0 && !!motionFile?.stream_url);
   // Safari (and every browser on iOS) only plays a file it can request in ranges, which a stream that is
   // still being written is not: there the player waits for the finished conversion.
@@ -487,7 +528,7 @@
     if (!f) return '';
     if (!useStream) return fileUrl(f.id);
     if (waitingForFile) return '';
-    const q = [level === 2 ? 'force=1' : '', vid.n ? `r=${vid.n}` : ''].filter(Boolean).join('&');
+    const q = [wantLenses ? 'pano=1' : '', level === 2 ? 'force=1' : '', vid.n ? `r=${vid.n}` : ''].filter(Boolean).join('&');
     return f.stream_url! + (q ? `?${q}` : '');
   });
   async function videoError() {
@@ -517,6 +558,10 @@
     // Sound but no picture: the browser lacks the video codec and plays the audio track alone.
     else if (isFinite(v.duration) && v.duration > 0) videoError();
   }
+  function toggleSharp() {
+    sharp = !sharp;
+    vid = { ...VID0 };
+  }
   function retryVideo() {
     vid = { level: 2, failed: false, n: vid.n + 1, status: null, ready: false };
   }
@@ -537,6 +582,7 @@
   $effect(() => {
     const url = useStream && !vid.failed ? motionFile?.stream_url : null;
     const force = level === 2;
+    const both = wantLenses;
     vid.n;
     if (!url) return;
     let alive = true;
@@ -546,7 +592,7 @@
     const tick = async () => {
       try {
         // start=1 also begins the conversion, which a browser that waits for the whole file needs.
-        const st = await api.streamStatus(url, { force, start: wholeFileOnly });
+        const st = await api.streamStatus(url, { force, pano: both, start: wholeFileOnly });
         if (!alive) return;
         vid.status = st;
         if (st.state === 'running' || st.state === 'none') {
@@ -806,6 +852,7 @@
     if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || sheet || plan) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (panoOn && pano?.key(k)) return e.preventDefault();
     const { my } = limits(target.s);
     const pageY = stageH * 0.85;
     if (k === 'Escape') {
@@ -851,6 +898,9 @@
       detail = null;
       error = '';
       playLive = false;
+      flat = false;
+      asPano = false;
+      sharp = false;
       showRaw = null;
       fullOk = false;
       fade = false;
@@ -994,12 +1044,19 @@
               <div class="badge glass"><LoaderCircle size={14} class="spin" />正在转码{streamPct !== null ? ` ${streamPct}%` : ''}，这个浏览器要等转完才能播放</div>
             {:else}
               <!-- svelte-ignore a11y_media_has_caption -->
-              <video class="media" bind:this={videoEl} style={boxStyle} src={videoSrc} controls autoplay playsinline poster={thumbUrl(id)}
+              <video class="media" class:under={panoOn} bind:this={videoEl} style={boxStyle} src={videoSrc} controls={!panoOn} autoplay playsinline poster={thumbUrl(id)}
                 onloadedmetadata={videoMeta} onerror={videoError}></video>
+              {#if panoOn && videoEl}
+                {#key videoSrc}
+                  <PanoView bind:this={pano} kind={panoKind ?? 'equirect'} video={videoEl} calibration={metaValue('Parameters')} camera={a?.model ?? ''} ontap={() => ui.touch && (chromeOn = !chromeOn)} onfail={panoFailed} />
+                {/key}
+              {/if}
               {#if useStream && vid.status?.state === 'running'}
                 <div class="badge glass"><LoaderCircle size={14} class="spin" />正在转码{streamPct !== null ? ` ${streamPct}%` : ''}，完成前不能拖动进度</div>
               {/if}
             {/if}
+          {:else if panoOn && primary}
+            <PanoView bind:this={pano} kind={panoKind ?? 'equirect'} src={primary.ext === 'insp' ? fileUrl(primary.id) : viewUrl(id)} calibration={metaValue('Parameters')} camera={a?.model ?? ''} ontap={() => ui.touch && (chromeOn = !chromeOn)} onfail={panoFailed} />
           {:else}
             <div class="media" style={boxStyle}>
               {#if !fullOk && !phErr}
@@ -1029,7 +1086,8 @@
       {#if nextId !== null}{@render side(nextId, 1)}{/if}
     </div>
 
-    {#if !ui.compact}
+    <!-- Inside a 360° picture a swipe turns the view, so phones get the arrows too. -->
+    {#if !ui.compact || (panoOn && chromeOn)}
       {#if prevId !== null}<button class="nav prev" onclick={() => go(-1)} title="上一张 (←)"><ChevronLeft size={28} /></button>{/if}
       {#if nextId !== null}<button class="nav next" onclick={() => go(1)} title="下一张 (→)"><ChevronRight size={28} /></button>{/if}
     {/if}
@@ -1068,6 +1126,12 @@
       {/if}
     </div>
     <span class="grow"></span>
+    {#if panoKind || maybePano}
+      {#if lensPair && proxy && panoOn}
+        <button class="livebtn" class:on={sharp} onclick={toggleSharp} title="相机自带的预览视频打开快但不清晰；高清要先把两个镜头的原画拼到一起">高清</button>
+      {/if}
+      <button class="livebtn" class:on={panoOn} onclick={togglePano} title={panoOn ? '改看平面画面' : '360° 环视'}><Rotate3d size={14} />360°</button>
+    {/if}
     {#if liveVideo && primary?.online}
       <button class="livebtn" class:on={playLive}
         onpointerenter={(e) => e.pointerType === 'mouse' && (playLive = true)}
@@ -1269,6 +1333,8 @@
   .media img.full { opacity: 0; }
   .media img.full.fade { transition: opacity .2s; }
   .media img.full.ok { opacity: 1; }
+  /* Still playing, only not visible: the 360° view draws its frames. */
+  video.media.under { opacity: 0; pointer-events: none; }
   video.media { object-fit: contain; background: #000; }
   .stage.pannable { cursor: grab; }
   .stage.grabbing { cursor: grabbing; }

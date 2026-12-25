@@ -26,6 +26,8 @@ pub struct FileRow {
     pub duration_ms: Option<i64>,
     pub content_identifier: Option<String>,
     pub motion_photo: bool,
+    /// Spherical picture or video in the usual 2:1 projection.
+    pub equirect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +189,13 @@ pub fn group_dir(files: &[FileRow]) -> Vec<Group> {
         }
     }
 
+    // Spheres exported by a stitching program are ordinary JPG / MP4 files.
+    for g in &mut groups {
+        if matches!(g.kind, "photo" | "video") && by_id[&g.primary].equirect {
+            g.kind = "pano360";
+        }
+    }
+
     // 3. Sidecars: IMG_1.xmp / IMG_1.aae match by stem; IMG_1.JPG.json / IMG_1.JPG.xmp match by full name.
     let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut by_stem_group: HashMap<&str, usize> = HashMap::new();
@@ -228,7 +237,7 @@ mod tests {
                     ext,
                     duration_ms: *dur,
                     content_identifier: cid.map(|s| s.to_string()),
-                    motion_photo: false,
+                    ..Default::default()
                 }
             })
             .collect()
@@ -285,6 +294,18 @@ mod tests {
         let p = find(&g, 3);
         assert_eq!(p.primary, 3);
         assert!(p.members.contains(&(4, "raw")));
+    }
+
+    #[test]
+    fn exported_spheres() {
+        let mut f = rows(&[
+            ("sphere.jpg", None, None),
+            ("sphere.dng", None, None),
+            ("flat.jpg", None, None),
+        ]);
+        f[0].equirect = true;
+        let g = group_dir(&f);
+        assert_eq!((find(&g, 1).kind, find(&g, 3).kind), ("pano360", "photo"));
     }
 
     #[test]

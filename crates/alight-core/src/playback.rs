@@ -90,6 +90,8 @@ pub struct VideoInfo {
 pub struct Probe {
     pub duration_s: Option<f64>,
     pub video: Option<VideoInfo>,
+    /// A second picture track: 360° cameras store one per lens.
+    pub video2: Option<VideoInfo>,
     pub audio_codec: Option<String>,
 }
 
@@ -135,7 +137,7 @@ pub fn parse_probe(text: &str) -> Probe {
         }
         if let Some((_, v)) = t.split_once(": Video: ") {
             // Cover art and embedded thumbnails are not the film.
-            if p.video.is_some() || t.contains("(attached pic)") {
+            if p.video2.is_some() || t.contains("(attached pic)") {
                 continue;
             }
             let f = top_level_fields(v);
@@ -155,7 +157,7 @@ pub fn parse_probe(text: &str) -> Probe {
                     }
                 }
             }
-            p.video = Some(VideoInfo {
+            let info = VideoInfo {
                 codec,
                 pix_fmt: pix_fmt.to_string(),
                 width: w,
@@ -165,7 +167,8 @@ pub fn parse_probe(text: &str) -> Probe {
                     || color.contains("bottom first")
                     || color.contains("top coded first")
                     || color.contains("bottom coded first"),
-            });
+            };
+            *(if p.video.is_none() { &mut p.video } else { &mut p.video2 }) = Some(info);
         } else if let Some((_, a)) = t.split_once(": Audio: ") {
             if p.audio_codec.is_none() {
                 p.audio_codec = a
@@ -347,6 +350,55 @@ pub fn video_filter(v: &VideoInfo, max_height: u32, info: &FfmpegInfo) -> String
     }
     chain.push("format=yuv420p".into());
     chain.join(",")
+}
+
+/// Where the two lens pictures of a 360° video are.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lenses {
+    /// Two tracks of one file (Insta360 X4 and later).
+    Tracks,
+    /// The other lens is in a file of its own (ONE X to X3 at 5.7K).
+    File(std::path::PathBuf),
+}
+
+/// The two lens pictures side by side, the layout the viewer expects. The size limit for ordinary
+/// videos does not apply: only a small part of the sphere is on the screen at a time. 4096 wide is
+/// the most that H.264 encoders on graphics cards take.
+fn lenses_filter(l: &Lenses, p: &Probe) -> String {
+    let second = match l {
+        Lenses::Tracks => "0:v:1",
+        Lenses::File(_) => "1:v:0",
+    };
+    let side = p.video.as_ref().map_or(2048, |v| v.height.clamp(480, 2048) / 2 * 2);
+    format!("[0:v:0]scale={side}:{side}[a];[{second}]scale={side}:{side}[b];[a][b]hstack=shortest=1,format=yuv420p[v]")
+}
+
+/// Like [`stream_args`], for a 360° video whose lenses are recorded separately.
+pub fn lenses_args(
+    input: &Path,
+    lenses: &Lenses,
+    p: &Probe,
+    encoder: &str,
+    hw_decode: bool,
+    info: &FfmpegInfo,
+) -> Vec<OsString> {
+    let mut a = stream_args(input, p, Mode::Transcode, encoder, hw_decode, 0, info);
+    let at = |a: &[OsString], s: &str| a.iter().position(|x| x == s).unwrap_or(a.len());
+    // -vf and its value become a graph over both pictures.
+    let vf = at(&a, "-vf");
+    a[vf] = "-filter_complex".into();
+    a[vf + 1] = lenses_filter(lenses, p).into();
+    let map = at(&a, "-map");
+    a[map + 1] = "[v]".into();
+    if let Lenses::File(second) = lenses {
+        let mut extra: Vec<OsString> = Vec::new();
+        if hw_decode && !info.hwaccels.is_empty() {
+            extra.extend(["-hwaccel".into(), "auto".into()]);
+        }
+        extra.extend(["-i".into(), second.as_os_str().to_owned()]);
+        a.splice(map..map, extra);
+    }
+    a
 }
 
 /// Arguments (after the program name) that write a fragmented MP4 to stdout and progress
@@ -538,6 +590,20 @@ At least one output file must be specified";
             joined.contains("-c:v h264_nvenc") && joined.ends_with("-f mp4 pipe:1"),
             "{joined}"
         );
+        let pano = |l: &Lenses| {
+            lenses_args(Path::new("00.insv"), l, &p, "libx264", false, &info)
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let two = pano(&Lenses::File("10.insv".into()));
+        assert!(two.contains("-i 00.insv -i 10.insv -map [v] -map 0:a:0?"), "{two}");
+        assert!(
+            two.contains("-filter_complex [0:v:0]scale=1080:1080[a];[1:v:0]"),
+            "{two}"
+        );
+        assert!(pano(&Lenses::Tracks).contains("-i 00.insv -map [v]"));
         let copy: Vec<String> = stream_args(Path::new("in.mkv"), &p, Mode::Remux, "", true, 1080, &info)
             .iter()
             .map(|a| a.to_string_lossy().into_owned())

@@ -608,6 +608,7 @@ impl Library {
                         duration_ms: ex.duration_ms,
                         content_identifier: ex.content_identifier.clone(),
                         motion_photo: ex.motion_photo,
+                        equirect: ex.equirect,
                     },
                     ex,
                     rel: r.get(5)?,

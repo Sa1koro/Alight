@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use alight_core::playback::{self, MediaSettings, Mode, Probe};
+use alight_core::playback::{self, Lenses, MediaSettings, Mode, Probe};
 use alight_core::tools::{self, FfmpegInfo};
 use alight_core::Library;
 use anyhow::{bail, Context, Result};
@@ -21,6 +21,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
@@ -82,6 +83,8 @@ struct Targets {
     ext: String,
     copy: PathBuf,
     h264: PathBuf,
+    /// Both lenses of a 360° video side by side.
+    lenses: PathBuf,
     settings: MediaSettings,
 }
 
@@ -111,8 +114,43 @@ fn targets(lib: &Library, file_id: i64) -> Result<Targets> {
         ext: ext.to_lowercase(),
         copy: dir.join(format!("{stem}-copy.mp4")),
         h264: dir.join(format!("{stem}-h264-{}.mp4", settings.max_height)),
+        lenses: dir.join(format!("{stem}-lenses.mp4")),
         settings,
     })
+}
+
+/// The file with the other lens: VID_..._00_001.insv and VID_..._10_001.insv of the same shot.
+fn other_lens(lib: &Library, file_id: i64) -> Result<Option<PathBuf>> {
+    let c = lib.conn()?;
+    let id: Option<i64> = c
+        .query_row(
+            "SELECT o.id FROM file f JOIN file o ON o.asset_id = f.asset_id AND o.id != f.id AND o.dir_rel = f.dir_rel
+             WHERE f.id = ?1 AND o.state = 'present' AND o.cloud = 0 AND o.media_class = f.media_class
+             ORDER BY o.name LIMIT 1",
+            [file_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => lib.file_path(&c, id),
+        None => Ok(None),
+    }
+}
+
+/// Where the lenses of this video are, or None when one picture already holds everything.
+fn lenses_of(lib: &Library, file_id: i64, probe: &Probe) -> Result<Option<Lenses>> {
+    let Some(v) = &probe.video else { return Ok(None) };
+    if v.width > v.height * 3 / 2 {
+        return Ok(None);
+    }
+    if probe
+        .video2
+        .as_ref()
+        .is_some_and(|b| (b.width, b.height) == (v.width, v.height))
+    {
+        return Ok(Some(Lenses::Tracks));
+    }
+    Ok(other_lens(lib, file_id)?.map(Lenses::File))
 }
 
 fn key_of(p: &Path) -> String {
@@ -128,8 +166,22 @@ enum Plan {
     Tail(Arc<Job>),
 }
 
-fn plan(lib: &Library, file_id: i64, force: bool) -> Result<Plan> {
+/// `pano`: a 360° video, whose two lenses are wanted in one picture.
+fn plan(lib: &Library, file_id: i64, force: bool, pano: bool) -> Result<Plan> {
     let t = targets(lib, file_id)?;
+    if pano {
+        if t.lenses.is_file() {
+            return Ok(Plan::Serve(t.lenses));
+        }
+        if let Some(j) = lock(&JOBS).get(&key_of(&t.lenses)) {
+            return Ok(Plan::Tail(j.clone()));
+        }
+        let probe = playback::probe(&t.input)?;
+        if let Some(l) = lenses_of(lib, file_id, &probe)? {
+            let out = t.lenses.clone();
+            return start(t, probe, Mode::Transcode, out, Some(l));
+        }
+    }
     if !force && t.copy.is_file() {
         return Ok(Plan::Serve(t.copy));
     }
@@ -152,6 +204,10 @@ fn plan(lib: &Library, file_id: i64, force: bool) -> Result<Plan> {
         Mode::Remux => t.copy.clone(),
         Mode::Transcode => t.h264.clone(),
     };
+    start(t, probe, mode, final_path, None)
+}
+
+fn start(t: Targets, probe: Probe, mode: Mode, final_path: PathBuf, lenses: Option<Lenses>) -> Result<Plan> {
     let key = key_of(&final_path);
     if let Some((at, why)) = lock(&FAILED).get(&key) {
         if at.elapsed() < Duration::from_secs(30) {
@@ -189,6 +245,7 @@ fn plan(lib: &Library, file_id: i64, force: bool) -> Result<Plan> {
         job: job.clone(),
         key,
         input: t.input,
+        lenses,
         probe,
         attempts,
         settings: t.settings,
@@ -206,6 +263,7 @@ struct Run {
     job: Arc<Job>,
     key: String,
     input: PathBuf,
+    lenses: Option<Lenses>,
     probe: Probe,
     attempts: Vec<(Mode, String)>,
     settings: MediaSettings,
@@ -247,15 +305,11 @@ impl Run {
                 };
                 s.out_us = 0;
             });
-            let args = playback::stream_args(
-                &self.input,
-                &self.probe,
-                *mode,
-                encoder,
-                self.settings.hw_decode,
-                self.settings.max_height,
-                &self.info,
-            );
+            let (hw, size) = (self.settings.hw_decode, self.settings.max_height);
+            let args = match &self.lenses {
+                Some(l) => playback::lenses_args(&self.input, l, &self.probe, encoder, hw, &self.info),
+                None => playback::stream_args(&self.input, &self.probe, *mode, encoder, hw, size, &self.info),
+            };
             let mut child = tools::quiet_command(&exe)
                 .args(&args)
                 .stdin(Stdio::null())
@@ -400,6 +454,7 @@ fn tail_body(job: Arc<Job>, file: tokio::fs::File) -> Body {
 struct StreamParams {
     force: Option<String>,
     start: Option<String>,
+    pano: Option<String>,
 }
 
 fn flag(v: &Option<String>) -> bool {
@@ -412,11 +467,11 @@ async fn stream(
     Query(q): Query<StreamParams>,
     req: Request,
 ) -> ApiResult<Response> {
-    let force = flag(&q.force);
+    let (force, pano) = (flag(&q.force), flag(&q.pano));
     // The job may finish between looking it up and opening its file: look again.
     for _ in 0..3 {
         let l = lib.clone();
-        match blocking(move || plan(&l, id, force)).await? {
+        match blocking(move || plan(&l, id, force, pano)).await? {
             Plan::Direct => {
                 return Ok((
                     StatusCode::TEMPORARY_REDIRECT,
@@ -456,7 +511,7 @@ async fn stream_status(
     UrlPath(id): UrlPath<i64>,
     Query(q): Query<StreamParams>,
 ) -> ApiResult<Json<Value>> {
-    let (force, start) = (flag(&q.force), flag(&q.start));
+    let (force, start, pano) = (flag(&q.force), flag(&q.start), flag(&q.pano));
     let v = blocking(move || {
         let job_json = |j: &Job| {
             let st = j.state.borrow().clone();
@@ -467,7 +522,7 @@ async fn stream_status(
             json!({ "state": "running", "progress": progress, "encoder": st.encoder, "error": Value::Null })
         };
         if start {
-            return Ok(match plan(&lib, id, force) {
+            return Ok(match plan(&lib, id, force, pano) {
                 Ok(Plan::Serve(_)) => json!({ "state": "ready", "progress": 1.0, "error": Value::Null }),
                 Ok(Plan::Direct) => json!({ "state": "direct", "progress": 1.0, "error": Value::Null }),
                 Ok(Plan::Tail(j)) => job_json(&j),
@@ -475,6 +530,18 @@ async fn stream_status(
             });
         }
         let t = targets(&lib, id)?;
+        if pano {
+            if t.lenses.is_file() {
+                return Ok(json!({ "state": "ready", "progress": 1.0, "error": Value::Null }));
+            }
+            let key = key_of(&t.lenses);
+            if let Some(j) = lock(&JOBS).get(&key).cloned() {
+                return Ok(job_json(&j));
+            }
+            if let Some(why) = lock(&FAILED).get(&key).map(|f| f.1.clone()) {
+                return Ok(json!({ "state": "failed", "progress": Value::Null, "error": why }));
+            }
+        }
         if (!force && t.copy.is_file()) || t.h264.is_file() {
             return Ok(json!({ "state": "ready", "progress": 1.0, "error": Value::Null }));
         }

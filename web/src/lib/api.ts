@@ -135,8 +135,8 @@ export const api = {
     }),
   asset: (id: number) => req<AssetDetail>(`/api/assets/${id}`),
   /** `start` begins the conversion without a player attached; `force` asks for a real re-encode to H.264. */
-  streamStatus: (streamUrl: string, o: { start?: boolean; force?: boolean } = {}) =>
-    req<StreamStatus>(`${streamUrl}/status?${o.start ? 'start=1&' : ''}${o.force ? 'force=1' : ''}`),
+  streamStatus: (streamUrl: string, o: { start?: boolean; force?: boolean; pano?: boolean } = {}) =>
+    req<StreamStatus>(`${streamUrl}/status?${o.start ? 'start=1&' : ''}${o.pano ? 'pano=1&' : ''}${o.force ? 'force=1' : ''}`),
   retryThumb: (id: number) => req<{ ok: boolean; error: string | null }>(`/api/assets/${id}/thumb/retry`, { method: 'POST' }),
   roots: () => req<Root[]>('/api/roots'),
   addRoot: (path: string) =>
