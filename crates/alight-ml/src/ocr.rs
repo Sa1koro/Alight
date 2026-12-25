@@ -83,7 +83,9 @@ impl Ocr {
         for corners in self.find(img)?.into_iter().take(MAX_LINES) {
             let strip = cut(img, &corners);
             let (text, score) = self.read_line(&strip)?;
-            if score >= MIN_READ && !text.trim().is_empty() {
+            // A lone letter or digit is nearly always a round or straight thing in the picture.
+            let lone = text.trim().len() < 2;
+            if score >= MIN_READ && !lone {
                 lines.push(Line {
                     text: text.trim().to_string(),
                     score,
