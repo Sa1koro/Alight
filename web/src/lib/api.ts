@@ -61,6 +61,8 @@ export type City = { path: string; country: string; state: string; city: string;
 export function placePath(p: PlaceName, level: 'city' | 'district' = 'district') {
   return [p.country, p.state, p.city, level === 'district' ? p.district : ''].filter(Boolean).join('/');
 }
+export type Memory = { year: number; ids: number[]; cover: number };
+export type Memories = { near: boolean; years: Memory[] };
 export type Facet = { value: string; label: string; count: number };
 export type Folder = { vol: number; dir: string; name: string; count: number; cover: number | null; online?: boolean };
 export type DuplicateStack = {
@@ -127,6 +129,8 @@ export const api = {
   facets: (q = '') => req<Record<string, Facet[]>>(`/api/facets?${q}`),
   /** Days on which something came into the library, newest first. */
   recent: () => req<{ day: string; count: number }[]>('/api/recent'),
+  /** Photos from this day in earlier years; `near`: from the days around it, as there are none. */
+  memories: (date: string) => req<Memories>(`/api/memories?date=${date}`),
   places: () => req<City[]>('/api/places'),
   folders: (q = '') => req<{ children: Folder[]; here: number }>(`/api/folders?${q}`),
   list: (q = '') => req<{ total: number; items: (TimelineAsset & { name: string | null })[] }>(`/api/assets?${q}`),

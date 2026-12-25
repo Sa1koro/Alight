@@ -17,6 +17,7 @@
   import Gallery from '$lib/Gallery.svelte';
   import SelectionBar from '$lib/SelectionBar.svelte';
   import AssetMenu from '$lib/AssetMenu.svelte';
+  import MemoryStrip from '$lib/MemoryStrip.svelte';
   import ActiveFilters from '$lib/ActiveFilters.svelte';
   import ZoomIn from '@lucide/svelte/icons/zoom-in';
   import ZoomOut from '@lucide/svelte/icons/zoom-out';
@@ -309,6 +310,7 @@
     {#snippet header()}
       <div class="ghead">
         <div class="filters"><ActiveFilters albumName={chrome.albumName} /></div>
+        {#if ready && !activeCount()}<MemoryStrip dismissable />{/if}
         {#if !ui.compact && ready}
           <div class="summary">
             <span class="muted tnum">{total.toLocaleString()} 项</span>

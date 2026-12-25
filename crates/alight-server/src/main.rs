@@ -177,6 +177,7 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         .route("/api/map/points", get(map_points::map_points))
         .route("/api/facets", get(facets))
         .route("/api/places", get(places))
+        .route("/api/memories", get(memories))
         .route("/api/recent", get(recent))
         .route("/api/folders", get(folders))
         .route("/api/assets", get(list_assets))
@@ -557,6 +558,16 @@ async fn places(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
     })
     .await?;
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct Today {
+    /// The date where the user is, `YYYY-MM-DD`.
+    date: chrono::NaiveDate,
+}
+
+async fn memories(State(lib): State<AppState>, Query(q): Query<Today>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!(blocking(move || lib.memories(q.date)).await?)))
 }
 
 /// The days on which something was added, newest first.

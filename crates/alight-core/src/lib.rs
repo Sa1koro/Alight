@@ -19,6 +19,7 @@ pub mod hashing;
 pub mod library;
 pub mod media;
 pub mod metadata;
+pub mod memories;
 pub mod ops;
 pub mod paths;
 pub mod picture;
