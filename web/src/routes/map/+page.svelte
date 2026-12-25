@@ -3,7 +3,8 @@
   import { page } from '$app/state';
   import 'maplibre-gl/dist/maplibre-gl.css';
   import type { Marker } from 'maplibre-gl';
-  import { api, ApiError, mapApi, tileUrl, thumbUrl, type MapConfig, type MapPoint, type MapBounds, type TimelineAsset } from '$lib/api';
+  import { api, ApiError, mapApi, thumbUrl, type MapConfig, type MapPoint, type MapBounds, type TimelineAsset } from '$lib/api';
+  import { baseSource, invertInDark } from '$lib/basemap';
   import { gcjToWgs, wgsToGcj } from '$lib/geo';
   import { filter, filterQuery } from '$lib/filter.svelte';
   import { openViewer, viewer } from '$lib/viewer-state.svelte';
@@ -66,8 +67,7 @@
   let autoRetried = false;
   let settingsOpen = $state(false);
   const coord = $derived(cfg?.coord ?? 'wgs84');
-  // The dark theme dims drawn maps by inverting them; imagery and already-dark styles are left alone.
-  const invert = $derived(ui.dark && (cfg ? cfg.kind === 'map' && !cfg.dark : true));
+  const invert = $derived(ui.dark && invertInDark(cfg));
   const tilesFailing = $derived(errStreak >= 4);
   // Ask the server why, once: it downloads the tiles, so only it knows (proxy refused, timeout, blocked...).
   $effect(() => {
@@ -94,19 +94,6 @@
     });
   });
 
-  function baseSource() {
-    // Older server without the tile endpoint: straight from OpenStreetMap, as before.
-    if (!cfg) return { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 19, attribution: '© OpenStreetMap contributors' };
-    const esc = (t: string) => t.replace(/[<>&]/g, (c) => (c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&amp;'));
-    return {
-      type: 'raster',
-      // The source id is part of the URL, so the browser never shows one source's cached tiles for another.
-      tiles: [`${location.origin}${tileUrl}?s=${encodeURIComponent(cfg.source)}&v=${encodeURIComponent(cfg.tile_version ?? tileVer)}`],
-      tileSize: 256,
-      maxzoom: cfg.max_zoom ?? 19,
-      attribution: esc(cfg.attribution ?? '')
-    };
-  }
   function applyBase() {
     if (!map) return;
     errStreak = 0;
@@ -114,7 +101,7 @@
     failHidden = false;
     if (map.getLayer('base')) map.removeLayer('base');
     if (map.getSource('base')) map.removeSource('base');
-    map.addSource('base', baseSource());
+    map.addSource('base', baseSource(cfg, tileVer));
     map.addLayer({ id: 'base', type: 'raster', source: 'base' }, map.getLayer('hit') ? 'hit' : undefined);
   }
   /** The settings sheet saved something: new source, proxy or cleared cache. */
@@ -477,7 +464,7 @@
       const p = untrack(() => place);
       map = new maplibregl.Map({
         container: el,
-        style: { version: 8, sources: { base: baseSource() }, layers: [{ id: 'base', type: 'raster', source: 'base' }] },
+        style: { version: 8, sources: { base: baseSource(cfg, tileVer) }, layers: [{ id: 'base', type: 'raster', source: 'base' }] },
         ...(restored ? cameraOptions(restored) : { center: p ? placePosition(p) : [110, 30], zoom: p ? 14 : 2 }),
         attributionControl: { compact: true },
         dragRotate: false,
