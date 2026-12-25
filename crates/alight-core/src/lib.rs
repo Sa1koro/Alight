@@ -28,10 +28,12 @@ pub mod progress;
 pub mod purge;
 pub mod query;
 pub mod scanner;
+pub mod smart;
 pub mod storage;
 pub mod tags;
 pub mod thumbs;
 pub mod tools;
+pub mod vector;
 pub mod volume;
 
 pub use library::Library;

@@ -54,18 +54,22 @@ pub fn cache_path(cache_dir: &Path, sub: &str, asset_id: i64) -> PathBuf {
 /// `edge` value for "keep the original resolution".
 pub const FULL_EDGE: u32 = u32::MAX;
 
-/// Render a JPEG no larger than `edge` pixels on its long side. Returns its size.
-pub fn render(src: &Source, edge: u32, out: &Path) -> Result<(u32, u32)> {
+/// The picture as it is shown, no larger than `edge` pixels on its long side.
+pub fn picture(src: &Source, edge: u32) -> Result<DynamicImage> {
     let img = match &src.edit {
         Some(e) => e.apply(decode(src, e.source_edge(edge))?),
         None => decode(src, edge)?,
     };
-    let img = if img.width() > edge || img.height() > edge {
+    Ok(if img.width() > edge || img.height() > edge {
         img.thumbnail(edge, edge)
     } else {
         img
-    };
-    let rgb = img.to_rgb8();
+    })
+}
+
+/// Render a JPEG no larger than `edge` pixels on its long side. Returns its size.
+pub fn render(src: &Source, edge: u32, out: &Path) -> Result<(u32, u32)> {
+    let rgb = picture(src, edge)?.to_rgb8();
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }

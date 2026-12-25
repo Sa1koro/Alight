@@ -25,11 +25,15 @@ pub struct Library {
     pub dir: PathBuf,
     pub db_path: PathBuf,
     pub cache_dir: PathBuf,
+    /// Downloaded AI models.
+    pub models_dir: PathBuf,
     pub progress: Arc<Progress>,
     /// File operations hold it exclusively; indexing holds it shared one slice at a time.
     pub(crate) ops_gate: Arc<OpsGate>,
     /// ExifTool kept open for on-demand reads (viewer info panel).
     exif: Mutex<Option<ExifTool>>,
+    /// Vectors for search by description, loaded with the first search.
+    pub(crate) smart: crate::smart::Memory,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -106,6 +110,7 @@ fn merge_annotations(conn: &Connection, from: i64, into: i64) -> Result<()> {
         )?
         .execute(params![from, into])?;
     }
+    crate::smart::merge(conn, from, into)?;
     conn.execute(
         "DELETE FROM asset WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM file WHERE asset_id = ?1)",
         [from],
@@ -120,9 +125,11 @@ impl Library {
             dir: dir.to_path_buf(),
             db_path: dir.join("library.db"),
             cache_dir: dir.join("cache"),
+            models_dir: dir.join("models"),
             progress: Arc::new(Progress::default()),
             ops_gate: Arc::default(),
             exif: Mutex::new(None),
+            smart: Default::default(),
         };
         std::fs::create_dir_all(&lib.cache_dir)?;
         db::open(&lib.db_path)?;
@@ -1153,7 +1160,7 @@ impl Library {
             .replace('\\', "/"))
     }
 
-    fn asset_source(&self, conn: &Connection, asset_id: i64) -> Result<Option<SourceRow>> {
+    pub(crate) fn asset_source(&self, conn: &Connection, asset_id: i64) -> Result<Option<SourceRow>> {
         Ok(conn
             .query_row(
                 &format!("SELECT {SOURCE_COLS} FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1"),
@@ -1288,7 +1295,7 @@ pub(crate) struct SourceRow {
     rel: String,
     class: MediaClass,
     orientation: Option<i64>,
-    size: Option<(u32, u32)>,
+    pub size: Option<(u32, u32)>,
     proxy: Option<String>,
     live: Option<String>,
     pub cloud: bool,
@@ -1352,7 +1359,7 @@ pub(crate) struct MediaSource {
     pub path: PathBuf,
     pub class: MediaClass,
     orientation: Option<i64>,
-    size: Option<(u32, u32)>,
+    pub size: Option<(u32, u32)>,
     proxy: Option<PathBuf>,
     live: Option<PathBuf>,
     edit: Option<PictureEdit>,
@@ -1373,7 +1380,7 @@ impl MediaSource {
 }
 
 /// One line for the database and the UI.
-fn short_error(e: &anyhow::Error) -> String {
+pub(crate) fn short_error(e: &anyhow::Error) -> String {
     let s = format!("{e:#}").replace(['\r', '\n'], " ");
     s.chars().take(300).collect()
 }

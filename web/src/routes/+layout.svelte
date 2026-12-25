@@ -44,23 +44,45 @@
   });
 
   const path = $derived(page.url.pathname);
-  const filterable = $derived(path === '/' || path === '/map' || path === '/folders');
+  const filterable = $derived(path === '/' || path === '/map' || path === '/folders' || path === '/search');
+  /** Here the box describes the picture instead of filtering by words. */
+  const describing = $derived(path === '/search');
   const current = $derived(nav.find((n) => isActive(n.href, path)));
   const running = $derived(!!status?.progress.running);
   const pct = $derived(status && status.progress.total ? Math.min(100, (status.progress.done / status.progress.total) * 100) : null);
 
   // Search box: shared filter text, applied after a short pause.
-  let q = $state(filter.f.q ?? '');
+  let q = $state('');
   let qTimer: ReturnType<typeof setTimeout>;
   $effect(() => {
     // Keep the box in sync when the chip is cleared elsewhere.
-    const fq = filter.f.q ?? '';
+    const fq = describing ? (page.url.searchParams.get('text') ?? '') : (filter.f.q ?? '');
     if (fq !== q.trim() && document.activeElement !== searchEl) q = fq;
   });
   function onSearch() {
     clearTimeout(qTimer);
+    if (describing) return;
     qTimer = setTimeout(() => (filter.f = { ...filter.f, q: q.trim() || undefined }), 300);
   }
+  /** Enter: look for pictures that match the description. The words stop being a filter then. */
+  function describe(e?: KeyboardEvent) {
+    if (e && (e.key !== 'Enter' || e.isComposing)) return;
+    const text = q.trim();
+    if (!text) {
+      if (describing) goto('/search', { keepFocus: true });
+      return;
+    }
+    clearTimeout(qTimer);
+    if (filter.f.q) filter.f = { ...filter.f, q: undefined };
+    if (ui.compact) searchEl?.blur();
+    goto(`/search?text=${encodeURIComponent(text)}`, { keepFocus: !ui.compact });
+  }
+  function clearSearch() {
+    q = '';
+    if (describing) goto('/search', { keepFocus: true });
+    else onSearch();
+  }
+  const placeholder = $derived(describing ? '描述画面，例如：海边的狗' : '搜索地点、人物、标签、备注、图中文字或文件名');
   let searchEl = $state<HTMLInputElement>();
   let searchOpen = $state(false); // phone: the top bar turns into a search field
   $effect(() => {
@@ -71,7 +93,7 @@
   });
   function closeSearch() {
     searchOpen = false;
-    if (q) {
+    if (q && !describing) {
       q = '';
       filter.f = { ...filter.f, q: undefined };
     }
@@ -164,7 +186,8 @@
       <header class="top">
         {#if searchOpen}
           <button class="icon" onclick={closeSearch} aria-label="返回"><ArrowLeft size={20} /></button>
-          <input class="msearch" type="search" placeholder="搜索地点、标签、备注、相机或文件名" bind:this={searchEl} bind:value={q} oninput={onSearch} enterkeyhint="search" />
+          <input class="msearch" type="search" {placeholder} bind:this={searchEl} bind:value={q} oninput={onSearch} onkeydown={describe} enterkeyhint="search" />
+          {#if q.trim() && !describing}<button class="desc" onclick={() => describe()}>找画面</button>{/if}
         {:else}
           <h1 class="title">{path === '/' ? '栖光' : (current?.label ?? '栖光')}</h1>
           {#if running}
@@ -184,8 +207,10 @@
       <header class="top">
         <label class="search">
           <Search size={17} />
-          <input type="search" placeholder="搜索地点、标签、备注、相机或文件名" bind:this={searchEl} bind:value={q} oninput={onSearch} />
-          {#if q}<button class="icon clear" onclick={() => ((q = ''), onSearch())} aria-label="清除"><X size={15} /></button>{:else}<kbd>/</kbd>{/if}
+          <input type="search" {placeholder} bind:this={searchEl} bind:value={q} oninput={onSearch} onkeydown={describe} />
+          {#if q}
+            {#if !describing}<button class="desc" onclick={() => describe()} title="按画面内容搜索（智能搜索）">找画面 <kbd>↵</kbd></button>{/if}
+            <button class="icon clear" onclick={clearSearch} aria-label="清除"><X size={15} /></button>{:else}<kbd>/</kbd>{/if}
         </label>
         <button class="fbtn" class:on={activeCount() > 0 || chrome.filterOpen} onclick={() => (chrome.filterOpen = !chrome.filterOpen)}>
           <SlidersHorizontal size={16} /> 筛选{#if activeCount()}<span class="count">{activeCount()}</span>{/if}
@@ -263,7 +288,7 @@
       <section>
         <h3>键盘与鼠标</h3>
         <dl>
-          <dt><kbd>/</kbd> <kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>搜索</dd>
+          <dt><kbd>/</kbd> <kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>搜索；输入后按 <kbd>Enter</kbd> 按画面内容找照片</dd>
           <dt><kbd>F</kbd></dt><dd>打开 / 关闭筛选</dd>
           <dt><kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>9</kbd></dt><dd>切换页面</dd>
           <dt><kbd>Ctrl</kbd>+滚轮 · <kbd>+</kbd> <kbd>-</kbd></dt><dd>放大 / 缩小缩略图</dd>
@@ -324,6 +349,7 @@
   nav { display: flex; flex-direction: column; gap: 2px; }
   .side nav a { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 12px; border-radius: 10px; color: var(--muted);
     white-space: nowrap; transition: background .15s, color .15s; font-weight: 500; }
+  .desc { flex: none; height: 26px; padding: 0 8px 0 10px; font-size: 12.5px; border-radius: 8px; color: var(--accent); background: var(--accent-soft); border: 0; }
   .side nav a:hover { background: var(--panel); color: var(--text); }
   .side nav a.active { background: var(--accent-soft); color: var(--accent); }
   .sep { height: 1px; background: var(--line); margin: 10px 8px; }

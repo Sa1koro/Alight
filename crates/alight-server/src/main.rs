@@ -58,8 +58,10 @@ mod map;
 mod map_points;
 mod mcp;
 mod media;
+mod models;
 mod organize;
 mod proxy;
+mod smart;
 
 type AppState = Arc<Library>;
 
@@ -152,8 +154,9 @@ async fn serve(args: Args) -> anyhow::Result<()> {
                 Err(e) => tracing::warn!("thumbnail check failed: {e:#}"),
             }
             if lib.thumb_retry_wanted() {
-                spawn_thumbnails(lib);
+                spawn_thumbnails(lib.clone());
             }
+            smart::spawn(lib);
         });
     }
 
@@ -181,6 +184,7 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         .merge(organize::router())
         .merge(media::router())
         .merge(map::router())
+        .merge(smart::router())
         .merge(ai::router())
         .merge(mcp::router())
         .route("/api/ops", get(list_ops))
@@ -324,6 +328,7 @@ pub(crate) fn task_done(lib: &AppState) {
     if !lib.progress.cancelled() && lib.thumb_retry_wanted() {
         spawn_thumbnails(lib.clone());
     }
+    smart::kick();
 }
 
 /// Notice thumbnails that are out of date (different FFmpeg) or lost (files deleted) and mark
@@ -345,6 +350,7 @@ pub(crate) fn spawn_thumbnails(lib: AppState) -> bool {
             Err(_) => lib.progress.error("生成缩略图时出现内部错误，请查看日志".into()),
         }
         lib.progress.finish();
+        smart::kick();
     });
     true
 }
@@ -740,6 +746,7 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
         asset["edited"] = json!(alight_core::edits::of_asset(&c, id)?);
         asset["place"] = json!(alight_core::places::of_asset(&c, id)?);
         asset["tags"] = json!(lib.asset_tags(&c, id)?);
+        asset["smart"] = Library::smart_detail(&c, id)?;
         asset["notes"] = json!(c.query_row("SELECT notes FROM asset WHERE id = ?1", [id], |r| r
             .get::<_, Option<String>>(0))?);
         let mut st = c.prepare(

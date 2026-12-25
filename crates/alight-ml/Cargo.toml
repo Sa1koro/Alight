@@ -1,0 +1,16 @@
+[package]
+name = "alight-ml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+tracing.workspace = true
+# ONNX Runtime is loaded from a file the user downloads (see alight-server smart.rs), so the program
+# itself starts and builds without it.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24", "directml"] }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }

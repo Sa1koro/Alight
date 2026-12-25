@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/alight-core", "crates/alight-server"]
+members = ["crates/alight-ml", "crates/alight-core", "crates/alight-server"]
 
 [workspace.package]
 version = "0.1.0"

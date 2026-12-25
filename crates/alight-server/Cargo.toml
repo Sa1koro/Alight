@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 alight-core = { path = "../alight-core" }
+alight-ml = { path = "../alight-ml" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,10 +23,13 @@ clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 chrono.workspace = true
+image.workspace = true
 ureq = { version = "3", default-features = false, features = ["native-tls", "json", "gzip", "win-system-proxy", "socks-proxy"] }
 futures-util = { version = "0.3", default-features = false }
 base64 = "0.22"
 blake3.workspace = true
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+sha2 = "0.11.3"
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -144,6 +144,7 @@ struct EditPictures {
 async fn edit_pictures(State(lib): State<AppState>, Json(b): Json<EditPictures>) -> ApiResult<Json<Value>> {
     let l = lib.clone();
     let n = blocking(move || l.edit_pictures(&b.asset_ids, &b.change)).await?;
+    crate::smart::kick();
     Ok(Json(json!({ "changed": n, "thumb_epoch": lib.thumb_epoch() })))
 }
 

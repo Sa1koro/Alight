@@ -9,7 +9,7 @@
   // element's real size instead of a transform scale, so it stays sharp at any zoom in every browser.
   import { onDestroy, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
-  import { api, org, ops, type OpView, viewUrl, viewFullUrl, thumbUrl, fileUrl, fmtBytes, fmtDuration, placePath, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
+  import { api, org, ops, type OpView, viewUrl, viewFullUrl, faceUrl, type Face, thumbUrl, fileUrl, fmtBytes, fmtDuration, placePath, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
   import { viewer, closeViewer as close, leaveViewer as leave, step, neighbour, dropCurrent, viewerList, show } from './viewer-state.svelte';
   import { filter } from './filter.svelte';
   import { chrome } from './chrome.svelte';
@@ -23,6 +23,7 @@
   import MiniMap from './MiniMap.svelte';
   import TagSheet from './TagSheet.svelte';
   import AlbumSheet from './AlbumSheet.svelte';
+  import PersonSheet from './PersonSheet.svelte';
   import EditSheet from './EditSheet.svelte';
   import Sheet from './Sheet.svelte';
   import X from '@lucide/svelte/icons/x';
@@ -55,6 +56,7 @@
   import RotateSquare from '@lucide/svelte/icons/rotate-cw-square';
   import Presentation from '@lucide/svelte/icons/presentation';
   import ImageDown from '@lucide/svelte/icons/image-down';
+  import ScanSearch from '@lucide/svelte/icons/scan-search';
   import Plus from '@lucide/svelte/icons/plus';
   import Minus from '@lucide/svelte/icons/minus';
   import Lock from '@lucide/svelte/icons/lock';
@@ -76,6 +78,7 @@
   let showRaw = $state<number | null>(null);
   let infoOpen = $state(!ui.compact && (localStorage.getItem('alight.viewerInfo') ?? 'true') === 'true');
   let chromeOn = $state(true);
+  let textOpen = $state(false);
   let sheet = $state<'tags' | 'album' | 'more' | 'edit' | null>(null);
   let notes = $state('');
   // Per picture: load state of the full image, and what we know about its shape so far.
@@ -321,6 +324,21 @@
     filter.f = { tag: [String(t.id)] };
     leave('/');
   }
+  function showPerson(p: number) {
+    filter.f = { person: [String(p)] };
+    leave('/');
+  }
+  function showSimilar() {
+    leave(`/search?similar=${id}`);
+  }
+  /** The face whose person is being corrected. */
+  let naming = $state<Face | null>(null);
+  /** The face pointed at in the panel, framed in the picture. */
+  let framed = $state<Face | null>(null);
+  $effect(() => {
+    viewer.id;
+    framed = null;
+  });
   function showAlbum(al: { id: number; name: string }) {
     chrome.albumName = al.name;
     filter.f = { album: String(al.id) };
@@ -900,7 +918,7 @@
 
   function onkey(e: KeyboardEvent) {
     const t = e.target as HTMLElement;
-    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || sheet || plan) return;
+    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || sheet || plan || naming) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     if (panoOn && pano?.key(k)) return e.preventDefault();
@@ -1122,6 +1140,10 @@
                 <video src={liveSrc} autoplay playsinline onended={() => (playLive = false)} onerror={liveError}></video>
               {:else if !imgErr}
                 <img class="full" class:ok={fullOk} class:fade src={src} alt={primary?.name ?? ''} draggable="false" onload={fullLoaded} onerror={() => (imgErr = true)} />
+                {#if framed}
+                  {@const [x0, y0, x1, y1] = framed.rect}
+                  <span class="frame" style:left="{x0 * 100}%" style:top="{y0 * 100}%" style:width="{(x1 - x0) * 100}%" style:height="{(y1 - y0) * 100}%"></span>
+                {/if}
               {/if}
             </div>
             {#if imgErr}
@@ -1245,6 +1267,22 @@
           </div>
         {/if}
 
+        {#if a.smart?.faces.length}
+          <div class="faces">
+            {#each a.smart.faces as f (f.id)}
+              <div class="face" role="group" onpointerenter={(e) => e.pointerType === 'mouse' && (framed = f)} onpointerleave={() => (framed = null)}>
+                <button class="who" onclick={() => (f.person ? showPerson(f.person) : (naming = f))} title={f.person ? '查看有这个人的所有照片' : '这是谁？'}>
+                  <img src={faceUrl(f.id)} alt="" />
+                </button>
+                <button class="name" class:muted={!f.name} onclick={() => (naming = f)} title="改名字，或者改成别人">{f.name || (f.person ? '添加名字' : '这是谁？')}</button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+        {#if a.smart?.similar}
+          <div class="tags"><button class="chip" onclick={showSimilar}><ScanSearch size={13} />找相似的照片</button></div>
+        {/if}
+
         <ul class="facts">
           <li>
             <Calendar size={18} />
@@ -1301,6 +1339,11 @@
             <li><MapPin size={18} /><div><button class="jump muted" onclick={() => (sheet = 'edit')}>添加位置</button></div></li>
           {/if}
         </ul>
+        {#if a.smart?.text}
+          <h4 class="texthead">图中文字<button class="link" onclick={() => copyText(a.smart.text, '文字')}><Copy size={13} />复制</button></h4>
+          <div class="ocr" class:open={textOpen}>{a.smart.text}</div>
+          {#if a.smart.text.split('\n').length > 6 || a.smart.text.length > 200}<button class="link small" onclick={() => (textOpen = !textOpen)}>{textOpen ? '收起' : '显示全部'}</button>{/if}
+        {/if}
       {/if}
 
       <!-- Outside the block above, which is rebuilt for every photo: the map is kept and only moves. -->
@@ -1347,6 +1390,9 @@
   <PictureEditor id={a.id} edit={a.picture_edit as PictureEdit | null} onclose={(c) => ((editing = false), c && pictureChanged(id))} />
 {/if}
 {#if plan}<OpDialog {plan} onclose={planClosed} />{/if}
+{#if naming}
+  <PersonSheet face={naming} onclose={(c) => ((naming = null), c && reloadDetail())} />
+{/if}
 {#if sheet === 'tags' && a}
   <TagSheet ids={[a.id]} current={a.tags ?? []} onclose={(c) => ((sheet = null), c && reloadDetail())} />
 {:else if sheet === 'album' && a}
@@ -1477,6 +1523,17 @@
   .notes:hover { border-color: var(--line); }
   .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
   .tags .chip { height: 26px; font-size: 12px; padding: 0 10px; gap: 4px; }
+  .frame { position: absolute; border: 2px solid #fff; border-radius: 8px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .5), inset 0 0 0 1px rgba(0, 0, 0, .3); pointer-events: none; z-index: 2; }
+  .faces { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+  .face { width: 60px; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .who { padding: 0; border: 0; border-radius: 50%; background: var(--panel-2); width: 52px; height: 52px; overflow: hidden; }
+  .who img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .face .name { display: block; max-width: 100%; padding: 0 2px; border: 0; background: none; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+  .face .name:hover { background: none; color: var(--accent); }
+  .texthead { display: flex; align-items: center; justify-content: space-between; }
+  .texthead .link { font-size: 12.5px; gap: 4px; padding: 0; font-weight: 400; }
+  .ocr { white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.6; user-select: text; max-height: 9.6em; overflow: hidden; }
+  .ocr.open { max-height: none; }
   .facts { list-style: none; padding: 0; margin: 16px 0 0; display: flex; flex-direction: column; gap: 16px; }
   .facts li { display: flex; gap: 14px; align-items: flex-start; }
   .facts li > :global(svg) { color: var(--muted); flex: none; margin-top: 2px; }

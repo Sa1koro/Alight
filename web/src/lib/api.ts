@@ -239,6 +239,46 @@ export const org = {
   albumAssets: (id: number, add: number[], remove: number[] = []) => send('POST', `/api/albums/${id}/assets`, { add, remove })
 };
 
+// ---- local AI: search by description, people, text in pictures ----
+export type SmartTask = 'clip' | 'faces' | 'text';
+export type SmartSettings = Record<SmartTask, boolean> & { clip_model: string; hub: string; gpu: boolean; paused: boolean };
+export type SmartStatus = {
+  settings: SmartSettings;
+  models: { id: string; name: string; note: string; mb: number }[];
+  /** `counts` is null while the feature is off. */
+  tasks: Record<SmartTask, { on: boolean; installed: boolean; counts: { total: number; done: number; failed: number } | null }>;
+  phase: { name: 'off' | 'paused' | 'download' | 'waiting' | 'work' | 'group' | 'done' | 'error'; detail: string };
+  /** Bytes; total 0 = not known yet. */
+  download: { done: number; total: number };
+  gpu: boolean;
+  /** Pictures per minute. */
+  speed: number;
+  bytes: number;
+  unused_bytes: number;
+};
+export type SmartFailure = { asset: number; task: SmartTask; error: string; name: string | null };
+/** A face in a photo; `rect` is left, top, right, bottom as fractions of the picture. */
+export type Face = { id: number; person: number | null; name: string; rect: [number, number, number, number] };
+export type Person = { id: number; name: string; hidden: boolean; face: number | null; count: number };
+export const smart = {
+  status: () => req<SmartStatus>('/api/smart'),
+  save: (patch: Partial<SmartSettings>) => send<SmartStatus>('PUT', '/api/smart', patch),
+  retry: () => send<{ retried: number }>('POST', '/api/smart/retry'),
+  failures: () => req<SmartFailure[]>('/api/smart/failures'),
+  clear: (task: SmartTask) => send('POST', '/api/smart/clear', { task }),
+  cleanup: () => send<{ freed: number }>('POST', '/api/smart/cleanup'),
+  search: (text: string, q = '') => req<{ total: number; items: TimelineAsset[] }>(`/api/search/smart?text=${encodeURIComponent(text)}&${q}`),
+  similar: (id: number, q = '') => req<{ total: number; items: TimelineAsset[] }>(`/api/search/similar/${id}?${q}`),
+  people: (hidden = false) => req<{ on: boolean; people: Person[] }>('/api/people' + (hidden ? '?hidden=1' : '')),
+  updatePerson: (id: number, patch: { name?: string; hidden?: boolean; cover?: number }) => send('PATCH', `/api/people/${id}`, patch),
+  merge: (into: number, from: number[]) => send('POST', '/api/people/merge', { into, from }),
+  /** `person` 0 = somebody new, null = nobody. */
+  assign: (faces: number[], person: number | null, name?: string) =>
+    send<{ person: number | null }>('POST', '/api/people/assign', { faces, person, name }),
+  notInPhotos: (person: number, asset_ids: number[]) => send<{ removed: number }>('POST', `/api/people/${person}/remove`, { asset_ids })
+};
+export const faceUrl = (id: number) => stamped(`/api/faces/${id}/thumb`);
+
 // ---- map tiles: fetched and cached by the server, so phones on the LAN need no internet of their own ----
 export type MapPreset = {
   id: string;

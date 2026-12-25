@@ -1,6 +1,7 @@
 <script lang="ts">
   // Removable chips for the filters in effect, shown under the top bar.
   import X from '@lucide/svelte/icons/x';
+  import { people, loadPeople } from './people.svelte';
   import { filter, activeCount, kindNames, type Filter } from './filter.svelte';
 
   let { albumName }: { albumName?: string } = $props();
@@ -22,9 +23,13 @@
     if (f.lens?.length) out.push({ label: f.lens.length === 1 ? f.lens[0] : `镜头 · ${f.lens.length}`, clear: { lens: [] } });
     if (f.ext?.length) out.push({ label: f.ext.map((e) => e.toUpperCase()).join('、'), clear: { ext: [] } });
     if (f.place?.length) out.push({ label: f.place.length === 1 ? (f.place[0] === '(none)' ? '未知地点' : f.place[0].split('/').at(-1)!) : `地点 · ${f.place.length}`, clear: { place: [] } });
+    if (f.person?.length) out.push({ label: f.person.map((p) => people.list.find((x) => String(x.id) === p)?.name || '未命名的人').join('、'), clear: { person: [] } });
     if (f.gps) out.push({ label: f.gps === 'yes' ? '有位置' : '无位置', clear: { gps: undefined } });
     if (f.date) out.push({ label: f.date === 'exact' ? '时间准确' : '时间为推测', clear: { date: undefined } });
     return out;
+  });
+  $effect(() => {
+    if (filter.f.person?.length) loadPeople();
   });
   function clearAll() {
     filter.f = filter.f.dir ? { dir: filter.f.dir } : {};

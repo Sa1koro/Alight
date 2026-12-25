@@ -1,7 +1,7 @@
 <script lang="ts">
   // Actions for the current multi-selection. Desktop: replaces the top bar. Phone: count on top,
   // big action buttons at the bottom (where the tab bar normally is).
-  import { org, ops, type OpView } from './api';
+  import { org, ops, smart, type OpView } from './api';
   import type { Selection } from './selection.svelte';
   import { ui, toast } from './ui.svelte';
   import { live } from './live.svelte';
@@ -27,6 +27,8 @@
   import Presentation from '@lucide/svelte/icons/presentation';
   import { playList } from './slideshow.svelte';
   import { refreshStatus } from './server.svelte';
+  import { loadPeople } from './people.svelte';
+  import UserX from '@lucide/svelte/icons/user-x';
   import SendToAi from './ai/SendToAi.svelte';
 
   import Trash from '@lucide/svelte/icons/trash-2';
@@ -97,6 +99,21 @@
       const rest = selection.size - n;
       toast(`已旋转 ${n} 张照片` + (rest ? `，另外 ${rest} 项不是普通照片，没有改动` : ''));
       await refreshStatus();
+      changed('meta');
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+  }
+  /** Looking at one person's photos: these are of somebody else. */
+  const person = $derived(filter.f.person?.length === 1 ? Number(filter.f.person[0]) : null);
+  async function notThem() {
+    if (person === null || selection.loadingRange) return;
+    sheet = null;
+    try {
+      const { removed } = await smart.notInPhotos(person, selection.list());
+      toast(`已从这个人物里移出 ${removed} 张脸，以后不会再自动归进来`);
+      selection.clear();
+      loadPeople(true);
       changed('meta');
     } catch (e) {
       toast(String(e), 'error');
@@ -189,6 +206,7 @@
       <button onclick={() => (sheet = 'edit')}><CalendarClock size={18} />修改时间和位置…</button>
       <button onclick={() => turn(3)}><RotateCcw size={18} />向左转 90°</button>
       <button onclick={() => turn(1)}><RotateCw size={18} />向右转 90°</button>
+      {#if person !== null}<button onclick={notThem}><UserX size={18} />这些照片里不是这个人</button>{/if}
       <button onclick={play}><Presentation size={18} />播放幻灯片</button>
       <button onclick={() => favorite(false)}><HeartOff size={18} />取消收藏</button>
       {#if filter.f.hidden}

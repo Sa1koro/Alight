@@ -23,6 +23,8 @@ export type Filter = {
   hidden?: string;
   /** Day it came into the library: YYYY-MM-DD. */
   added?: string;
+  /** People (ids), all of them in the picture. */
+  person?: string[];
 };
 
 export const filter = $state<{ f: Filter }>({ f: {} });

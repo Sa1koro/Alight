@@ -17,6 +17,8 @@
   import Archive from '@lucide/svelte/icons/archive';
   import MapSettings from '$lib/MapSettings.svelte';
   import MediaSettings from '$lib/MediaSettings.svelte';
+  import SmartSettings from '$lib/SmartSettings.svelte';
+  import ScanSearch from '@lucide/svelte/icons/scan-search';
   import CacheSettings from '$lib/CacheSettings.svelte';
 
   let roots = $state<Root[]>([]);
@@ -37,7 +39,8 @@
     }
   }
   onMount(() => {
-    refresh();
+    // The list above changes the height: go to the section asked for once it is there.
+    refresh().then(() => setTimeout(() => location.hash && document.getElementById(location.hash.slice(1))?.scrollIntoView(), 50));
     const t = setInterval(() => {
       // A small library copies faster than one poll, so watch the storage card directly after a move.
       if (storeMsg && !storage?.next_dir) api.storage().then((s) => (storage = s)).catch(() => {});
@@ -169,6 +172,11 @@
         </details>
       {/if}
     {/if}
+  </section>
+
+  <section class="card" id="smart">
+    <h2><ScanSearch size={17} />智能识别</h2>
+    <SmartSettings />
   </section>
 
   {#if storage}

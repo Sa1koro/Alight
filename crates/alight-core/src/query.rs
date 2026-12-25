@@ -32,7 +32,8 @@ pub struct Filter {
     pub dir: Option<String>,
     /// "0" / "false" = only this folder. Strings because query strings arrive as text.
     pub sub: Option<String>,
-    /// Words that must all occur in the path, notes, camera, place name, tags or albums.
+    /// Words that must all occur in the path, notes, camera, place name, tags, albums, names of
+    /// people or the text in the picture.
     pub q: Option<String>,
     pub favorite: Option<String>,
     /// Bounding box `west,south,east,north` in degrees.
@@ -47,6 +48,8 @@ pub struct Filter {
     pub rating: Option<String>,
     /// "only" = the hidden assets, which every other view leaves out.
     pub hidden: Option<String>,
+    /// People (ids) who are all in the picture.
+    pub person: Option<String>,
     /// Day the asset came into the library, on this computer's calendar: `YYYY-MM-DD`.
     pub added: Option<String>,
 }
@@ -161,11 +164,14 @@ impl Filter {
                   OR a.id IN (SELECT xq.asset_id FROM asset_tag xq JOIN tag tq ON tq.id = xq.tag_id
                               WHERE tq.name LIKE ? ESCAPE '\\')
                   OR a.id IN (SELECT xq.asset_id FROM collection_asset xq JOIN collection cq ON cq.id = xq.collection_id
-                              WHERE cq.name LIKE ? ESCAPE '\\'))"
+                              WHERE cq.name LIKE ? ESCAPE '\\')
+                  OR a.id IN (SELECT xq.asset_id FROM smart_face xq JOIN person pq ON pq.id = xq.person_id
+                              WHERE pq.name LIKE ? ESCAPE '\\')
+                  OR a.id IN (SELECT asset_id FROM smart_text WHERE text LIKE ? ESCAPE '\\'))"
                     .into(),
             );
             let like = Sql::Text(format!("%{}%", like_escape(word)));
-            p.extend(std::iter::repeat_n(like, 6));
+            p.extend(std::iter::repeat_n(like, 8));
         }
         let places = values(&self.place);
         if !places.is_empty() {
@@ -203,6 +209,10 @@ impl Filter {
             if !parts.is_empty() {
                 w.push(format!("({})", parts.join(" OR ")));
             }
+        }
+        for id in values(&self.person).iter().filter_map(|p| p.parse::<i64>().ok()) {
+            w.push("EXISTS (SELECT 1 FROM smart_face xf WHERE xf.asset_id = a.id AND xf.person_id = ?)".into());
+            p.push(Sql::Integer(id));
         }
         if let Some(id) = self.album.as_deref().and_then(|s| s.parse::<i64>().ok()) {
             w.push(

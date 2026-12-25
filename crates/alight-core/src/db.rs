@@ -15,6 +15,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrate_v8.sql"),
     include_str!("migrate_v9.sql"),
     include_str!("migrate_v10.sql"),
+    include_str!("migrate_v11.sql"),
 ];
 pub const SCHEMA_VERSION: i64 = 1 + MIGRATIONS.len() as i64;
 
