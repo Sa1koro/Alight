@@ -22,6 +22,11 @@
   import Ellipsis from '@lucide/svelte/icons/ellipsis';
   import HeartOff from '@lucide/svelte/icons/heart-off';
   import Sparkles from '@lucide/svelte/icons/sparkles';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw-square';
+  import RotateCw from '@lucide/svelte/icons/rotate-cw-square';
+  import Presentation from '@lucide/svelte/icons/presentation';
+  import { playList } from './slideshow.svelte';
+  import { refreshStatus } from './server.svelte';
   import SendToAi from './ai/SendToAi.svelte';
 
   import Trash from '@lucide/svelte/icons/trash-2';
@@ -82,6 +87,25 @@
     } catch (e) {
       toast(String(e), 'error');
     }
+  }
+  /** A quarter turn, clockwise for 1 and back for 3. Only how the photos are shown. */
+  export async function turn(by: 1 | 3) {
+    if (selection.loadingRange) return;
+    sheet = null;
+    try {
+      const { changed: n } = await org.editPictures(selection.list(), { turn: by });
+      const rest = selection.size - n;
+      toast(`已旋转 ${n} 张照片` + (rest ? `，另外 ${rest} 项不是普通照片，没有改动` : ''));
+      await refreshStatus();
+      changed('meta');
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+  }
+  export function play() {
+    if (selection.loadingRange) return;
+    sheet = null;
+    playList(selection.list());
   }
   /** Nothing happens on the disk before the plan is confirmed in the dialog. */
   export async function remove() {
@@ -163,6 +187,9 @@
     <div class="menu">
       {#if ui.compact}<button onclick={() => (sheet = 'move')}><FolderInput size={18} />移动到文件夹…</button>{/if}
       <button onclick={() => (sheet = 'edit')}><CalendarClock size={18} />修改时间和位置…</button>
+      <button onclick={() => turn(3)}><RotateCcw size={18} />向左转 90°</button>
+      <button onclick={() => turn(1)}><RotateCw size={18} />向右转 90°</button>
+      <button onclick={play}><Presentation size={18} />播放幻灯片</button>
       <button onclick={() => favorite(false)}><HeartOff size={18} />取消收藏</button>
       {#if filter.f.hidden}
         <button onclick={() => hide(false)}><Eye size={18} />恢复显示</button>

@@ -1,3 +1,4 @@
+import type { PictureEdit } from './crop';
 import { live } from './live.svelte';
 
 export type Month = { month: string; count: number };
@@ -124,6 +125,8 @@ export const api = {
   months: (q = '') => req<Month[]>(`/api/timeline/months?${q}`),
   month: (ym: string, q = '') => req<TimelineAsset[]>(`/api/timeline/month/${ym}?${q}`),
   facets: (q = '') => req<Record<string, Facet[]>>(`/api/facets?${q}`),
+  /** Days on which something came into the library, newest first. */
+  recent: () => req<{ day: string; count: number }[]>('/api/recent'),
   places: () => req<City[]>('/api/places'),
   folders: (q = '') => req<{ children: Folder[]; here: number }>(`/api/folders?${q}`),
   list: (q = '') => req<{ total: number; items: (TimelineAsset & { name: string | null })[] }>(`/api/assets?${q}`),
@@ -207,6 +210,8 @@ const send = <T>(method: string, url: string, body?: unknown) =>
 export type TimeEdit = { set: string } | { shift: number } | 'reset';
 /** WGS-84 coordinates. */
 export type PlaceEdit = { set: { lat: number; lon: number } } | 'remove' | 'reset';
+/** `turn`: quarter turns clockwise on top of what is there. */
+export type PictureChange = { set: PictureEdit } | { turn: 1 | 2 | 3 } | 'reset';
 export type LocatedNeighbour = { asset_id: number; latitude: number; longitude: number; place: PlaceName | null; minutes: number };
 /** `level`: 0 country .. 3 district. */
 export type PlaceHit = { path: string; level: number; latitude: number; longitude: number };
@@ -222,6 +227,9 @@ export const org = {
   /** Correct capture time and position. Kept in the library; the files are not written. */
   edit: (asset_ids: number[], patch: { time?: TimeEdit; place?: PlaceEdit }) =>
     send<{ changed: number }>('POST', '/api/assets/edit', { asset_ids, ...patch }),
+  /** How photos are shown: turned, straightened, cropped. The files are not written. */
+  editPictures: (asset_ids: number[], change: PictureChange) =>
+    send<{ changed: number; thumb_epoch: number }>('POST', '/api/assets/picture', { asset_ids, change }),
   locatedAround: (id: number) => req<LocatedNeighbour[]>(`/api/assets/${id}/located-around`),
   searchPlaces: (q: string) => req<PlaceHit[]>(`/api/places/search?q=${encodeURIComponent(q)}`),
   albums: () => req<Album[]>('/api/albums'),
@@ -311,6 +319,8 @@ export const thumbUrl = (id: number) => stamped(`/api/assets/${id}/thumb`);
 export const viewUrl = (id: number, attempt = 0) => stamped(`/api/assets/${id}/view${attempt ? `?r=${attempt}` : ''}`);
 /** Original resolution as JPEG, for formats whose normal view is a reduced preview (RAW, HEIC...). */
 export const viewFullUrl = (id: number) => stamped(`/api/assets/${id}/view?size=full`);
+/** Without the user's turning and cropping, for the editor. */
+export const viewUneditedUrl = (id: number) => stamped(`/api/assets/${id}/view?unedited=1`);
 export const fileUrl = (id: number) => `/api/files/${id}/content`;
 
 export function fmtBytes(n: number): string {

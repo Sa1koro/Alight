@@ -21,6 +21,7 @@ pub mod media;
 pub mod metadata;
 pub mod ops;
 pub mod paths;
+pub mod picture;
 pub mod places;
 pub mod playback;
 pub mod progress;

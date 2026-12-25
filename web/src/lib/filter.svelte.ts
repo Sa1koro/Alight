@@ -21,6 +21,8 @@ export type Filter = {
   rating?: string;
   /** 'only' = the hidden photos, which no other view shows. */
   hidden?: string;
+  /** Day it came into the library: YYYY-MM-DD. */
+  added?: string;
 };
 
 export const filter = $state<{ f: Filter }>({ f: {} });

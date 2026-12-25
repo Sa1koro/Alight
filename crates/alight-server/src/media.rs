@@ -737,6 +737,7 @@ const CACHE_KINDS: &[(&str, &str)] = &[
     ("thumbs", "缩略图"),
     ("previews", "大图预览"),
     ("full", "原始分辨率预览"),
+    ("unedited", "裁剪前的原图"),
     ("video", "视频转码"),
     ("tiles", "地图瓦片"),
 ];
@@ -791,7 +792,7 @@ async fn cache_clear(State(lib): State<AppState>, Json(b): Json<ClearReq>) -> Ap
                 "thumbs" => {
                     lib.thumbs_cleared()?;
                 }
-                "previews" | "full" => lib.previews_changed()?,
+                "previews" | "full" | "unedited" => lib.previews_changed()?,
                 _ => {}
             }
         }

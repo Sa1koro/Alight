@@ -174,6 +174,7 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         .route("/api/map/points", get(map_points::map_points))
         .route("/api/facets", get(facets))
         .route("/api/places", get(places))
+        .route("/api/recent", get(recent))
         .route("/api/folders", get(folders))
         .route("/api/assets", get(list_assets))
         .route("/api/assets/brief", post(assets_brief))
@@ -355,10 +356,11 @@ async fn cancel_scan(State(lib): State<AppState>) -> Json<Value> {
 
 // ---------- timeline ----------
 
+use alight_core::picture::PictureEdit;
 use alight_core::query::{self, Filter, VISIBLE};
 
 const TIMELINE_COLS: &str = "a.id, a.kind, a.taken_at_local, a.date_source, a.width, a.height, a.orientation,
-    a.duration_ms, a.thumb_status, a.favorite, v.online";
+    a.duration_ms, a.thumb_status, a.favorite, v.online, a.picture_edit";
 const TIMELINE_FROM: &str =
     "asset a LEFT JOIN file pf ON pf.id = a.primary_file_id LEFT JOIN volume v ON v.id = pf.volume_id";
 
@@ -367,6 +369,10 @@ fn timeline_row(r: &rusqlite::Row) -> rusqlite::Result<TimelineAsset> {
     let o: Option<i64> = r.get(6)?;
     if matches!(o, Some(5..=8)) {
         std::mem::swap(&mut w, &mut h);
+    }
+    if let (Some(e), Some(x), Some(y)) = (PictureEdit::parse(r.get::<_, Option<String>>(11)?.as_deref()), w, h) {
+        let (x, y) = e.size(x, y);
+        (w, h) = (Some(x), Some(y));
     }
     Ok(TimelineAsset {
         id: r.get(0)?,
@@ -453,7 +459,7 @@ fn num(s: &Option<String>) -> Option<i64> {
     s.as_deref().and_then(|v| v.parse().ok())
 }
 
-/// Flat, paged list of assets (folder view): `order` = name | taken (newest first).
+/// Flat, paged list of assets (folder view): `order` = name | added | random | taken (newest first).
 async fn list_assets(State(lib): State<AppState>, Query(q): Query<ListParams>) -> ApiResult<Json<Value>> {
     let v = blocking(move || {
         let c = lib.conn()?;
@@ -465,6 +471,8 @@ async fn list_assets(State(lib): State<AppState>, Query(q): Query<ListParams>) -
         )?;
         let order = match q.order.as_deref() {
             Some("name") => "a.dir_rel, pf.name COLLATE NOCASE, a.id",
+            Some("added") => "a.created_at DESC, a.id DESC",
+            Some("random") => "random()",
             _ => "a.taken_at_local DESC, a.id DESC",
         };
         let mut st = c.prepare(&format!(
@@ -475,7 +483,7 @@ async fn list_assets(State(lib): State<AppState>, Query(q): Query<ListParams>) -
         let rows = st
             .query_map(rusqlite::params_from_iter(p), |r| {
                 let mut v = serde_json::to_value(timeline_row(r)?).unwrap_or_default();
-                v["name"] = json!(r.get::<_, Option<String>>(11)?);
+                v["name"] = json!(r.get::<_, Option<String>>(12)?);
                 Ok(v)
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -538,6 +546,22 @@ async fn places(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
                 "city": r.get::<_, String>(3)?, "count": r.get::<_, i64>(4)?, "last": r.get::<_, Option<String>>(5)?,
                 "cover": r.get::<_, i64>(6)?
             }))
+        })?;
+        Ok(json!(rows.collect::<Result<Vec<_>, _>>()?))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+/// The days on which something was added, newest first.
+async fn recent(State(lib): State<AppState>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || {
+        let c = lib.conn()?;
+        let mut st = c.prepare(&format!(
+            "SELECT date(a.created_at, 'localtime'), COUNT(*) FROM asset a WHERE {VISIBLE} GROUP BY 1 ORDER BY 1 DESC LIMIT 400"
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok(json!({ "day": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)? }))
         })?;
         Ok(json!(rows.collect::<Result<Vec<_>, _>>()?))
     })
@@ -710,6 +734,9 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
         let mut asset = asset;
         asset["hidden"] = json!(c.query_row("SELECT hidden FROM asset WHERE id = ?1", [id], |r| r
             .get::<_, i64>(0))? != 0);
+        let picture: Option<String> =
+            c.query_row("SELECT picture_edit FROM asset WHERE id = ?1", [id], |r| r.get(0))?;
+        asset["picture_edit"] = json!(PictureEdit::parse(picture.as_deref()));
         asset["edited"] = json!(alight_core::edits::of_asset(&c, id)?);
         asset["place"] = json!(alight_core::places::of_asset(&c, id)?);
         asset["tags"] = json!(lib.asset_tags(&c, id)?);
@@ -784,6 +811,8 @@ const BROWSER_IMAGES: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "gif", "w
 struct ViewParams {
     /// "full" = original resolution (for 1:1 viewing) instead of a 2048 px preview.
     size: Option<String>,
+    /// "1" = without the user's turning and cropping.
+    unedited: Option<String>,
 }
 
 async fn asset_view(
@@ -793,19 +822,20 @@ async fn asset_view(
     req: Request,
 ) -> ApiResult<Response> {
     let full = q.size.as_deref() == Some("full");
+    let unedited = q.unedited.is_some();
     let l = lib.clone();
     let direct = blocking(move || {
         let c = l.conn()?;
-        let row: Option<(i64, String, Option<i64>)> = c
+        let row: Option<(i64, String, bool)> = c
             .query_row(
-                "SELECT f.id, f.ext, a.orientation FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1",
+                "SELECT f.id, f.ext, a.picture_edit IS NOT NULL FROM asset a JOIN file f ON f.id = a.primary_file_id WHERE a.id = ?1",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         // Browsers honour EXIF orientation for JPEG themselves, so originals are fine to send.
         Ok(match row {
-            Some((fid, ext, _)) if BROWSER_IMAGES.contains(&ext.as_str()) => l.file_path(&c, fid)?,
+            Some((fid, ext, edited)) if BROWSER_IMAGES.contains(&ext.as_str()) && (unedited || !edited) => l.file_path(&c, fid)?,
             _ => None,
         })
     })
@@ -813,7 +843,7 @@ async fn asset_view(
     if let Some(p) = direct {
         return Ok(ServeFile::new(p).oneshot(req).await?.into_response());
     }
-    let preview = blocking(move || lib.preview_sized(id, full)).await?;
+    let preview = blocking(move || lib.preview_sized(id, full, unedited)).await?;
     Ok(jpeg_file(preview, req.headers()))
 }
 

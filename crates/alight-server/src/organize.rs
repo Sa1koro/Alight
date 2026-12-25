@@ -1,6 +1,7 @@
 //! Tags, albums, favourites, ratings and notes. Database only.
 
 use alight_core::edits::{PlaceEdit, TimeEdit};
+use alight_core::picture::PictureChange;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
@@ -17,6 +18,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/assets/tags", post(tag_assets))
         .route("/api/assets/update", post(update_assets))
         .route("/api/assets/edit", post(edit_assets))
+        .route("/api/assets/picture", post(edit_pictures))
         .route("/api/assets/{id}/located-around", get(located_around))
         .route("/api/places/search", get(search_places))
         .route("/api/albums", get(list_albums).post(create_album))
@@ -130,6 +132,19 @@ struct EditAssets {
 async fn edit_assets(State(lib): State<AppState>, Json(b): Json<EditAssets>) -> ApiResult<Json<Value>> {
     let n = blocking(move || lib.edit_assets(&b.asset_ids, b.time.as_ref(), b.place.as_ref())).await?;
     Ok(Json(json!({ "changed": n })))
+}
+
+#[derive(Deserialize)]
+struct EditPictures {
+    asset_ids: Vec<i64>,
+    change: PictureChange,
+}
+
+/// Turn, straighten, mirror and crop: how photos are shown, never what is in the files.
+async fn edit_pictures(State(lib): State<AppState>, Json(b): Json<EditPictures>) -> ApiResult<Json<Value>> {
+    let l = lib.clone();
+    let n = blocking(move || l.edit_pictures(&b.asset_ids, &b.change)).await?;
+    Ok(Json(json!({ "changed": n, "thumb_epoch": lib.thumb_epoch() })))
 }
 
 async fn located_around(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {

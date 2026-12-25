@@ -15,6 +15,7 @@
     if (f.kind?.length) out.push({ label: f.kind.map((k) => kindNames[k] ?? k).join('、'), clear: { kind: [] } });
     if (f.favorite) out.push({ label: '收藏', clear: { favorite: undefined } });
     if (f.from || f.to) out.push({ label: f.from === f.to ? f.from! : `${f.from ?? '…'} ~ ${f.to ?? '…'}`, clear: { from: undefined, to: undefined } });
+    if (f.added) out.push({ label: `${f.added} 添加`, clear: { added: undefined } });
     if (f.tag?.length) out.push({ label: f.tag.length === 1 && f.tag[0] === '(none)' ? '无标签' : `标签 · ${f.tag.length}`, clear: { tag: [] } });
     if (f.rating) out.push({ label: `${f.rating} 星以上`, clear: { rating: undefined } });
     if (f.model?.length) out.push({ label: f.model.length === 1 ? (f.model[0] === '(none)' ? '未知设备' : f.model[0]) : `设备 · ${f.model.length}`, clear: { model: [] } });

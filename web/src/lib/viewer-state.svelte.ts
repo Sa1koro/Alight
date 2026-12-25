@@ -54,9 +54,18 @@ export function dropCurrent() {
   viewer.index = Math.min(viewer.index, list.length - 1);
   viewer.id = list[viewer.index];
 }
+/** Ids the viewer goes through. */
+export const viewerList = () => list;
 export function neighbour(delta: number): number | null {
   const j = viewer.index + delta;
   return j >= 0 && j < list.length ? list[j] : null;
+}
+/** Go to another photo of the same list. */
+export function show(id: number) {
+  const i = list.indexOf(id);
+  if (viewer.id === null || i < 0) return;
+  viewer.index = i;
+  viewer.id = id;
 }
 export function step(delta: number) {
   const id = neighbour(delta);

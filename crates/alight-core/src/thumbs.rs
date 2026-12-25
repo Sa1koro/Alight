@@ -10,6 +10,7 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageReader};
 
 use crate::media::MediaClass;
+use crate::picture::PictureEdit;
 use crate::tools;
 
 pub const THUMB_EDGE: u32 = 480;
@@ -25,6 +26,8 @@ pub struct Source<'a> {
     pub live_video: Option<&'a Path>,
     /// Pixel size from the metadata, to notice a decoder that only returned one tile of a HEIC.
     pub expect: Option<(u32, u32)>,
+    /// Turned or cropped by the user.
+    pub edit: Option<PictureEdit>,
 }
 
 impl<'a> Source<'a> {
@@ -36,6 +39,7 @@ impl<'a> Source<'a> {
             orientation: None,
             live_video: None,
             expect: None,
+            edit: None,
         }
     }
 }
@@ -52,7 +56,10 @@ pub const FULL_EDGE: u32 = u32::MAX;
 
 /// Render a JPEG no larger than `edge` pixels on its long side. Returns its size.
 pub fn render(src: &Source, edge: u32, out: &Path) -> Result<(u32, u32)> {
-    let img = decode(src, edge)?;
+    let img = match &src.edit {
+        Some(e) => e.apply(decode(src, e.source_edge(edge))?),
+        None => decode(src, edge)?,
+    };
     let img = if img.width() > edge || img.height() > edge {
         img.thumbnail(edge, edge)
     } else {
@@ -71,7 +78,12 @@ pub fn render(src: &Source, edge: u32, out: &Path) -> Result<(u32, u32)> {
     {
         let mut buf = Vec::new();
         let quality = if edge <= THUMB_EDGE { 80 } else { 88 };
-        JpegEncoder::new_with_quality(&mut buf, quality).encode_image(&rgb)?;
+        let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality);
+        // An edited photo stands in for the original on the screen: keep its colours exact.
+        if let Some(icc) = src.edit.as_ref().and_then(|_| jpeg_profile(src.path)) {
+            let _ = image::ImageEncoder::set_icc_profile(&mut encoder, icc);
+        }
+        encoder.encode_image(&rgb)?;
         std::fs::write(&tmp, &buf)?;
     }
     std::fs::rename(&tmp, out)?;
@@ -113,6 +125,13 @@ fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
     dec.read_info().ok()?;
     dec.info().map(|i| (i.width as u32, i.height as u32))
+}
+
+/// Colour profile of a JPEG file (Display P3 on phones).
+fn jpeg_profile(path: &Path) -> Option<Vec<u8>> {
+    let mut dec = jpeg_decoder::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?));
+    dec.read_info().ok()?;
+    dec.icc_profile()
 }
 
 fn ext_lower(path: &Path) -> String {

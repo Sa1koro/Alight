@@ -47,6 +47,8 @@ pub struct Filter {
     pub rating: Option<String>,
     /// "only" = the hidden assets, which every other view leaves out.
     pub hidden: Option<String>,
+    /// Day the asset came into the library, on this computer's calendar: `YYYY-MM-DD`.
+    pub added: Option<String>,
 }
 
 pub const VISIBLE: &str =
@@ -114,6 +116,15 @@ impl Filter {
         if let Some(t) = self.to.as_deref().filter(|s| !s.is_empty()) {
             w.push("a.taken_at_local < ?".into());
             p.push(Sql::Text(date_end(t)));
+        }
+        if let Some(d) = self.added.as_deref().filter(|s| !s.is_empty()) {
+            // Bounds in UTC, so the index on created_at is used.
+            w.push(
+                "a.created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', ?, 'utc')
+                 AND a.created_at < strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+1 day', 'utc')"
+                    .into(),
+            );
+            p.extend([Sql::Text(d.to_string()), Sql::Text(d.to_string())]);
         }
         match self.gps.as_deref() {
             Some("yes") => w.push("a.latitude IS NOT NULL".into()),
@@ -441,7 +452,13 @@ mod tests {
         assert_eq!(at("(none)"), [3]);
         c.execute("UPDATE asset SET hidden = 1 WHERE id = 2", []).unwrap();
         assert_eq!(q("trip"), [1, 3]);
-        assert_eq!(find(Filter { hidden: Some("only".into()), ..Default::default() }), [2]);
+        assert_eq!(
+            find(Filter {
+                hidden: Some("only".into()),
+                ..Default::default()
+            }),
+            [2]
+        );
         c.execute("UPDATE asset SET hidden = 0", []).unwrap();
         let f = facets(
             &c,

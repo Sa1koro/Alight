@@ -226,7 +226,7 @@
 
 <SelectionBar bind:this={bar} bind:sheet {selection} all={allIds} />
 {#if menu}
-  <AssetMenu {menu} {selection} onopen={(id) => openViewer(id, allIds)} onsheet={(s) => (sheet = s)} onfavorite={(on) => bar?.favorite(on)} onhide={(on) => bar?.hide(on)} ondelete={() => bar?.remove()} onclose={() => (menu = null)} />
+  <AssetMenu {menu} {selection} onopen={(id) => openViewer(id, allIds)} onsheet={(s) => (sheet = s)} onfavorite={(on) => bar?.favorite(on)} onhide={(on) => bar?.hide(on)} ondelete={() => bar?.remove()} onturn={(by) => bar?.turn(by)} onplay={() => bar?.play()} onclose={() => (menu = null)} />
 {/if}
 
 <style>

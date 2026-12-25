@@ -148,6 +148,34 @@
     return true;
   }
 
+  /**
+   * Scroll to the next (1) or previous (-1) line of days. `false`: there is none; a number: that
+   * section has to be loaded first.
+   */
+  export function stepDay(dir: 1 | -1): boolean | number {
+    if (!scroller) return false;
+    const y = scroller.scrollTop + 6;
+    const { blocks } = lay;
+    const found = (b: (typeof blocks)[number]) => {
+      if (b.kind === 'placeholder') return b.si;
+      scroller!.scrollTop = Math.max(0, b.top - 6);
+      return true;
+    };
+    const stop = (b: (typeof blocks)[number]) => b.kind === 'day' || b.kind === 'placeholder';
+    if (dir > 0) {
+      for (const b of blocks) if (stop(b) && b.top > y + 2) return found(b);
+    } else {
+      for (let i = blocks.length - 1; i >= 0; i--) if (stop(blocks[i]) && blocks[i].top < y - 2) return found(blocks[i]);
+    }
+    return false;
+  }
+  /** The section at the top of the screen, and whether it is scrolled to its very start. */
+  export function topSection(): { si: number; atStart: boolean } {
+    const y = scroller?.scrollTop ?? 0;
+    const si = sectionAt(lay, y + 8);
+    return { si, atStart: y <= (lay.secTop[si] ?? 0) + 8 };
+  }
+
   const overscan = $derived(Math.max(600, viewH));
   const shown = $derived(visibleBlocks(lay.blocks, scrollTop - overscan, scrollTop + viewH + overscan));
 
@@ -432,7 +460,7 @@
         {@const s = sections[b.si]}
         <div class="shead" style:transform="translateY({b.top - headH}px)" style:height="{b.h}px">
           {#if selection}
-            <button class="gcheck" class:on={selection.allOf(b.ids)} onclick={() => groupToggle(b.ids)} aria-label="选择整月"><Check size={14} strokeWidth={3} /></button>
+            <button class="gcheck" class:on={selection.allOf(b.ids)} onclick={() => groupToggle(b.ids)} aria-label="选择这一组"><Check size={14} strokeWidth={3} /></button>
           {/if}
           <h2>{s.title}</h2>
           {#if s.subtitle}<span class="sub">{s.subtitle}</span>{/if}

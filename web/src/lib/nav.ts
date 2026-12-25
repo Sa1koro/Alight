@@ -8,6 +8,7 @@ import History from '@lucide/svelte/icons/history';
 import HardDrive from '@lucide/svelte/icons/hard-drive';
 import MapPinned from '@lucide/svelte/icons/map-pinned';
 import Album from '@lucide/svelte/icons/book-image';
+import ClockPlus from '@lucide/svelte/icons/clock-plus';
 import Sparkles from '@lucide/svelte/icons/sparkles';
 import Trash from '@lucide/svelte/icons/trash-2';
 
@@ -27,6 +28,7 @@ export const nav: NavItem[] = [
   { href: '/places', label: '地点', icon: MapPinned, group: 'library' },
   { href: '/folders', label: '文件夹', icon: FolderTree, tab: true, group: 'library' },
   { href: '/albums', label: '相册', icon: Album, tab: true, group: 'library' },
+  { href: '/recent', label: '最近添加', icon: ClockPlus, group: 'library' },
   { href: '/ai', label: 'AI 素材包', icon: Sparkles, group: 'library' },
   { href: '/duplicates', label: '重复文件', icon: CopyIcon, group: 'tools' },
   { href: '/operations', label: '操作记录', icon: History, group: 'tools' },

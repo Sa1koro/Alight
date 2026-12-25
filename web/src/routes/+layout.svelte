@@ -5,6 +5,8 @@
   import { onMount } from 'svelte';
   import Viewer from '$lib/Viewer.svelte';
   import { viewer } from '$lib/viewer-state.svelte';
+  import Slideshow from '$lib/Slideshow.svelte';
+  import { slideshow } from '$lib/slideshow.svelte';
   import { server, watchStatus, stageName } from '$lib/server.svelte';
   import { nav, isActive } from '$lib/nav';
   import { ui, initUi, setTheme, toasts, save } from '$lib/ui.svelte';
@@ -35,6 +37,10 @@
   // Back gesture / button closes the viewer (it pushed a history entry when it opened).
   $effect(() => {
     if (!page.state.viewer && viewer.id !== null) viewer.id = null;
+  });
+
+  $effect(() => {
+    if (!page.state.slideshow && slideshow.show) slideshow.show = null;
   });
 
   const path = $derived(page.url.pathname);
@@ -261,6 +267,9 @@
           <dt><kbd>F</kbd></dt><dd>打开 / 关闭筛选</dd>
           <dt><kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>9</kbd></dt><dd>切换页面</dd>
           <dt><kbd>Ctrl</kbd>+滚轮 · <kbd>+</kbd> <kbd>-</kbd></dt><dd>放大 / 缩小缩略图</dd>
+          <dt><kbd>D</kbd> · <kbd>M</kbd> · <kbd>Y</kbd></dt><dd>时间轴：跳到前一天 · 前一个月 · 前一年，加 <kbd>Shift</kbd> 往回跳</dd>
+          <dt><kbd>G</kbd></dt><dd>时间轴：跳到指定日期</dd>
+          <dt><kbd>P</kbd></dt><dd>播放幻灯片（时间轴和查看器）</dd>
           <dt>拖动空白处</dt><dd>框选</dd>
           <dt><kbd>Ctrl</kbd>/<kbd>Shift</kbd>+点击</dt><dd>多选 / 连续选择</dd>
           <dt><kbd>Ctrl</kbd>+<kbd>A</kbd> · <kbd>Esc</kbd></dt><dd>全选已加载 / 取消选择</dd>
@@ -269,6 +278,7 @@
           <dt><kbd>←</kbd> <kbd>→</kbd> · <kbd>Esc</kbd></dt><dd>查看器里切换 / 关闭</dd>
           <dt><kbd>I</kbd> · <kbd>S</kbd> · <kbd>0</kbd>-<kbd>5</kbd></dt><dd>查看器：信息面板 · 收藏 · 评分</dd>
           <dt><kbd>T</kbd> · <kbd>H</kbd> · <kbd>Del</kbd></dt><dd>查看器：标签 · 隐藏 · 删除</dd>
+          <dt><kbd>E</kbd> · <kbd>R</kbd> <kbd>Shift</kbd>+<kbd>R</kbd></dt><dd>查看器：旋转和裁剪 · 向右 / 向左转 90°</dd>
           <dt>滚轮 · 双击</dt><dd>查看器：以指针为中心缩放 · 在完整显示和 100% 之间切换</dd>
           <dt><kbd>Z</kbd> · <kbd>X</kbd> · <kbd>+</kbd> <kbd>-</kbd></dt><dd>查看器：适应 ↔ 100% · 填满 · 放大 / 缩小</dd>
           <dt>按住拖动 · <kbd>空格</kbd> <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>查看器：放大后移动画面 · 上下翻看长图</dd>
@@ -295,6 +305,7 @@
   {/each}
 </div>
 
+{#if slideshow.show}<Slideshow show={slideshow.show} />{/if}
 {#if viewer.id !== null}
   <Viewer />
 {/if}

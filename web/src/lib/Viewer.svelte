@@ -2,18 +2,23 @@
   // Full-screen viewer.
   // Touch: swipe left/right to browse, swipe down to close, swipe up for info, pinch or double-tap to
   // zoom, tap to hide the controls. Mouse / keyboard: arrows, wheel zoom at the cursor, drag to pan,
-  // double-click for 100%, Z / X for the zoom modes, I / S / 0-5 / F / T / Esc.
+  // double-click for 100%, Z / X for the zoom modes, E / R for crop and turn, P for the slideshow,
+  // I / S / 0-5 / F / T / Esc.
   //
   // The picture is laid out from its pixel size rather than by CSS fitting, and zooming changes the
   // element's real size instead of a transform scale, so it stays sharp at any zoom in every browser.
   import { onDestroy, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { api, org, ops, type OpView, viewUrl, viewFullUrl, thumbUrl, fileUrl, fmtBytes, fmtDuration, placePath, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
-  import { viewer, closeViewer as close, leaveViewer as leave, step, neighbour, dropCurrent } from './viewer-state.svelte';
+  import { viewer, closeViewer as close, leaveViewer as leave, step, neighbour, dropCurrent, viewerList, show } from './viewer-state.svelte';
   import { filter } from './filter.svelte';
   import { chrome } from './chrome.svelte';
   import { live } from './live.svelte';
   import { ui, copyText, toast } from './ui.svelte';
+  import PictureEditor from './PictureEditor.svelte';
+  import { editedSize, type PictureEdit } from './crop';
+  import { playList } from './slideshow.svelte';
+  import { refreshStatus } from './server.svelte';
   import OpDialog from './OpDialog.svelte';
   import MiniMap from './MiniMap.svelte';
   import TagSheet from './TagSheet.svelte';
@@ -46,6 +51,10 @@
   import FileIcon from '@lucide/svelte/icons/file';
   import BookImage from '@lucide/svelte/icons/book-image';
   import Maximize from '@lucide/svelte/icons/maximize';
+  import Crop from '@lucide/svelte/icons/crop';
+  import RotateSquare from '@lucide/svelte/icons/rotate-cw-square';
+  import Presentation from '@lucide/svelte/icons/presentation';
+  import ImageDown from '@lucide/svelte/icons/image-down';
   import Plus from '@lucide/svelte/icons/plus';
   import Minus from '@lucide/svelte/icons/minus';
   import Lock from '@lucide/svelte/icons/lock';
@@ -234,6 +243,47 @@
     const d = await api.asset(cur).catch(() => null);
     if (d && viewer.id === cur) detail = d;
   }
+  // ---- turning and cropping (kept in the library, the file stays as it is) ----
+  let editing = $state(false);
+  const editable = $derived(!!a && ['photo', 'live'].includes(a.kind) && !isMotion && !offline && !error && !imgErr && !panoOn);
+  /** The picture looks different now: forget what was known about it and load it again. */
+  async function pictureChanged(cur: number) {
+    natOf.delete(cur);
+    if (viewer.id === cur) {
+      fullOk = false;
+      phSize = null;
+      hi = 'none';
+      playLive = false;
+      setView('fit', 1, { x: 0, y: 0 });
+      auto = true;
+    }
+    await reloadDetail();
+  }
+  let turning = false;
+  async function turn(by: 1 | 3) {
+    if (!a || !editable || turning) return;
+    const cur = a.id;
+    turning = true;
+    try {
+      await org.editPictures([cur], { turn: by });
+      await refreshStatus();
+      await pictureChanged(cur);
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+    turning = false;
+  }
+  function downloadEdited() {
+    const el = document.createElement('a');
+    el.href = viewFullUrl(id);
+    el.download = (primary?.name.replace(/\.[^.]+$/, '') ?? String(id)) + '-edited.jpg';
+    el.click();
+  }
+  function play() {
+    sheet = null;
+    videoEl?.pause();
+    playList(viewerList(), id, show);
+  }
   function download(f: FileInfo) {
     const el = document.createElement('a');
     el.href = fileUrl(f.id);
@@ -289,7 +339,8 @@
   // Size from the index, turned the way the picture is displayed.
   const metaSize = $derived.by<Size | null>(() => {
     if (!a?.width || !a?.height) return null;
-    return a.orientation >= 5 && a.orientation <= 8 ? { w: a.height, h: a.width } : { w: a.width, h: a.height };
+    const s = a.orientation >= 5 && a.orientation <= 8 ? { w: a.height, h: a.width } : { w: a.width, h: a.height };
+    return editedSize(s, a.picture_edit as PictureEdit | null);
   });
   const fullSize = $derived(natOf.get(id) ?? null);
   const shape = $derived<Size | null>(isMotion ? (vidSize ?? metaSize) : (fullSize ?? metaSize ?? phSize));
@@ -878,6 +929,9 @@
     else if (k === '+' || k === '=') zoomAt(target.s * 1.4, 0, 0, 160);
     else if (k === '-') zoomAt(target.s / 1.4, 0, 0, 160);
     else if (k === 't') sheet = 'tags';
+    else if (k === 'e' && editable) editing = true;
+    else if (k === 'r' && editable) turn(e.shiftKey ? 3 : 1);
+    else if (k === 'p') play();
     else if (k === 'Delete') remove();
     else if (k === 'h') hide(!a?.hidden);
     else return;
@@ -897,6 +951,7 @@
     untrack(() => {
       detail = null;
       error = '';
+      editing = false;
       playLive = false;
       flat = false;
       asPano = false;
@@ -1142,6 +1197,7 @@
       {#if a}
         <button class="icon" class:fav={a.favorite} onclick={() => setFavorite(!a.favorite)} title="收藏 (S)"><Heart size={20} fill={a.favorite ? 'currentColor' : 'none'} /></button>
         <button class="icon" onclick={() => (sheet = 'tags')} title="标签 (T)"><Tag size={19} /></button>
+        <button class="icon" onclick={() => (editing = true)} disabled={!editable} title="旋转和裁剪 (E)"><Crop size={18} /></button>
         <button class="icon" onclick={remove} title="删除：移进隔离区，可以撤销 (Del)"><Trash size={19} /></button>
       {/if}
       <button class="icon" class:on={infoOpen} onclick={toggleInfo} title="信息 (I)"><Info size={20} /></button>
@@ -1221,6 +1277,7 @@
               <div>
                 <div class="name">{primary.name}</div>
                 <div class="muted small">{fileFacts}</div>
+                {#if a.picture_edit}<div class="muted small">旋转或裁剪过 <button class="jump" onclick={() => (editing = true)} disabled={!editable}>查看或恢复</button></div>{/if}
               </div>
             </li>
           {/if}
@@ -1286,6 +1343,9 @@
   <button class="pen" onclick={() => (sheet = 'edit')} title={label} aria-label={label}><Pencil size={13} /></button>
 {/snippet}
 
+{#if editing && a}
+  <PictureEditor id={a.id} edit={a.picture_edit as PictureEdit | null} onclose={(c) => ((editing = false), c && pictureChanged(id))} />
+{/if}
 {#if plan}<OpDialog {plan} onclose={planClosed} />{/if}
 {#if sheet === 'tags' && a}
   <TagSheet ids={[a.id]} current={a.tags ?? []} onclose={(c) => ((sheet = null), c && reloadDetail())} />
@@ -1303,6 +1363,12 @@
           <button class:on={mode === 'one'} disabled={!s100} onclick={() => ((sheet = null), setMode('one'))}>100%</button>
         </div>
       {/if}
+      <button onclick={play}><Presentation size={18} />从这里开始播放幻灯片</button>
+      {#if editable}
+        <button onclick={() => ((sheet = null), (editing = true))}><Crop size={18} />旋转和裁剪…</button>
+        <button onclick={() => ((sheet = null), turn(1))}><RotateSquare size={18} />向右转 90°</button>
+      {/if}
+      {#if a?.picture_edit && editable}<button onclick={() => ((sheet = null), downloadEdited())}><ImageDown size={18} />下载修改后的图片</button>{/if}
       {#if primary}
         <button onclick={() => ((sheet = null), download(primary))}><Download size={18} />下载原文件</button>
         <button onclick={() => ((sheet = null), copyText(primary.path, '路径'))}><Copy size={18} />复制文件路径</button>

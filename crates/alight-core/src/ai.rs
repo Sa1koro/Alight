@@ -1018,7 +1018,7 @@ impl Library {
         // The path is immutable per version so a previous render cannot replace a newer
         // attachment while its caller is reading it. Legacy ID-only cache files are ignored.
         let mut version = blake3::Hasher::new();
-        version.update(row.thumb_key.as_deref().unwrap_or_default().as_bytes());
+        version.update(row.picture_key().as_bytes());
         version.update(primary.as_bytes());
         for companion in [&mut src.proxy, &mut src.live_video] {
             if let Some(key) = companion.and_then(image_version) {

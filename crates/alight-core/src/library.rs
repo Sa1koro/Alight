@@ -16,6 +16,7 @@ use crate::gate::OpsGate;
 use crate::grouping::{self, FileRow};
 use crate::media::MediaClass;
 use crate::metadata::{self, ExifTool, Extracted};
+use crate::picture::PictureEdit;
 use crate::progress::Progress;
 use crate::scanner::{self, RootRef};
 use crate::{dedupe, edits, paths, thumbs, tools, volume};
@@ -75,6 +76,7 @@ fn merge_annotations(conn: &Connection, from: i64, into: i64) -> Result<()> {
         "UPDATE asset AS dst SET
            rating = MAX(dst.rating, src.rating), favorite = MAX(dst.favorite, src.favorite),
            hidden = MAX(dst.hidden, src.hidden), color_label = COALESCE(dst.color_label, src.color_label),
+           picture_edit = COALESCE(dst.picture_edit, src.picture_edit),
            notes = CASE WHEN COALESCE(dst.notes, '') = '' THEN src.notes
                         WHEN COALESCE(src.notes, '') = '' OR src.notes = dst.notes THEN dst.notes
                         ELSE dst.notes || char(10, 10) || src.notes END
@@ -1094,7 +1096,7 @@ impl Library {
             "UPDATE asset SET thumb_status = 'pending', thumb_error = NULL WHERE thumb_status IN ('ok', 'failed')",
             [],
         )?;
-        for sub in ["previews", "full"] {
+        for sub in ["previews", "full", "unedited"] {
             let dir = self.cache_dir.join(sub);
             if dir.is_dir() {
                 std::fs::remove_dir_all(&dir).with_context(|| format!("无法清空 {}", dir.display()))?;
@@ -1232,18 +1234,24 @@ impl Library {
 
     /// Large preview for formats the browser cannot show (HEIC, RAW, TIFF...). Cached.
     pub fn preview(&self, asset_id: i64) -> Result<PathBuf> {
-        self.preview_sized(asset_id, false)
+        self.preview_sized(asset_id, false, false)
     }
 
-    /// `full` keeps the original resolution (for 1:1 viewing) instead of 2048 pixels.
-    pub fn preview_sized(&self, asset_id: i64, full: bool) -> Result<PathBuf> {
+    /// `full` keeps the original resolution (for 1:1 viewing) instead of 2048 pixels. `unedited`
+    /// leaves out the user's turning and cropping, for the editor.
+    pub fn preview_sized(&self, asset_id: i64, full: bool, unedited: bool) -> Result<PathBuf> {
         let conn = self.conn()?;
-        let row = self.asset_source(&conn, asset_id)?.context("没有这个项目")?;
+        let mut row = self.asset_source(&conn, asset_id)?.context("没有这个项目")?;
+        let unedited = unedited && row.picture_edit.take().is_some();
         // The cache name carries the source file's identity, so an edited file gets a new preview.
-        let sub = if full { "full" } else { "previews" };
+        let sub = match (full, unedited) {
+            (_, true) => "unedited",
+            (true, _) => "full",
+            _ => "previews",
+        };
         let out = thumbs::cache_path(&self.cache_dir, sub, asset_id);
         let stamp = out.with_extension("key");
-        let mut key = row.thumb_key.clone().unwrap_or_default();
+        let mut key = row.picture_key();
         if row.class == MediaClass::ImageSpecial {
             // These go through FFmpeg, and what it returns depends on its version (an old one
             // gives a wrong picture for iPhone HEIC): a different FFmpeg means a new preview.
@@ -1272,7 +1280,7 @@ pub(crate) const SOURCE_COLS: &str = "a.id, f.volume_id, f.rel_path, f.media_cla
        AND px.cloud = 0 AND px.volume_id = f.volume_id LIMIT 1),
     (SELECT lv.rel_path FROM file lv WHERE lv.asset_id = a.id AND lv.role = 'live_video' AND lv.state = 'present'
        AND lv.cloud = 0 AND lv.volume_id = f.volume_id LIMIT 1),
-    f.cloud, a.thumb_status, a.thumb_path, a.thumb_error, a.thumb_key";
+    f.cloud, a.thumb_status, a.thumb_path, a.thumb_error, a.thumb_key, a.picture_edit";
 
 pub(crate) struct SourceRow {
     pub asset_id: i64,
@@ -1287,7 +1295,8 @@ pub(crate) struct SourceRow {
     pub thumb_status: String,
     pub thumb_path: Option<String>,
     pub thumb_error: Option<String>,
-    pub thumb_key: Option<String>,
+    thumb_key: Option<String>,
+    picture_edit: Option<String>,
 }
 
 pub(crate) fn source_row(r: &rusqlite::Row) -> rusqlite::Result<SourceRow> {
@@ -1309,10 +1318,21 @@ pub(crate) fn source_row(r: &rusqlite::Row) -> rusqlite::Result<SourceRow> {
         thumb_path: r.get(11)?,
         thumb_error: r.get(12)?,
         thumb_key: r.get(13)?,
+        picture_edit: r.get(14)?,
     })
 }
 
 impl SourceRow {
+    /// Changes whenever the picture would look different: other file, other rotation, edited here.
+    pub fn picture_key(&self) -> String {
+        let mut key = self.thumb_key.clone().unwrap_or_default();
+        if let Some(e) = &self.picture_edit {
+            key.push_str("|edit ");
+            key.push_str(e);
+        }
+        key
+    }
+
     /// Absolute paths, or None while the volume is offline. Companion files share the volume.
     pub fn locate(&self, mount_of: impl Fn(i64) -> Option<PathBuf>) -> Option<MediaSource> {
         let m = mount_of(self.volume_id)?;
@@ -1323,6 +1343,7 @@ impl SourceRow {
             size: self.size,
             proxy: self.proxy.as_ref().map(|p| paths::join(&m, p)),
             live: self.live.as_ref().map(|p| paths::join(&m, p)),
+            edit: PictureEdit::parse(self.picture_edit.as_deref()),
         })
     }
 }
@@ -1334,6 +1355,7 @@ pub(crate) struct MediaSource {
     size: Option<(u32, u32)>,
     proxy: Option<PathBuf>,
     live: Option<PathBuf>,
+    edit: Option<PictureEdit>,
 }
 
 impl MediaSource {
@@ -1345,6 +1367,7 @@ impl MediaSource {
             orientation: self.orientation,
             live_video: self.live.as_deref(),
             expect: self.size,
+            edit: self.edit.clone(),
         }
     }
 }
