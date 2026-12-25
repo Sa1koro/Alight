@@ -403,7 +403,7 @@
     im.onerror = () => viewer.id === cur && (hi = 'failed');
     im.src = viewFullUrl(cur);
   }
-  const src = $derived(hi === 'ok' ? viewFullUrl(id) : viewUrl(id) + (retry ? `?r=${retry}` : ''));
+  const src = $derived(hi === 'ok' ? viewFullUrl(id) : viewUrl(id, retry));
   function fullLoaded(e: Event) {
     const im = e.currentTarget as HTMLImageElement;
     const cur = id;

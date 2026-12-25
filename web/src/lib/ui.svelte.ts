@@ -3,7 +3,7 @@ import { browser } from '$app/environment';
 
 type Theme = 'system' | 'dark' | 'light';
 
-function stored<T>(key: string, fallback: T): T {
+export function stored<T>(key: string, fallback: T): T {
   if (!browser) return fallback;
   try {
     const v = localStorage.getItem('alight.' + key);
@@ -77,10 +77,12 @@ let tid = 0;
 export function toast(text: string, kind: 'info' | 'error' = 'info') {
   const id = ++tid;
   toasts.push({ id, text, kind });
+  // Long enough to read: a sentence or two stays up longer than a few words.
+  const ms = Math.min(10000, Math.max(kind === 'error' ? 5000 : 2200, text.length * 140));
   setTimeout(() => {
     const i = toasts.findIndex((t) => t.id === id);
     if (i >= 0) toasts.splice(i, 1);
-  }, kind === 'error' ? 5000 : 2200);
+  }, ms);
 }
 
 export async function copyText(text: string, what = '内容') {

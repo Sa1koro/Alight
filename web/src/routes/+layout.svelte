@@ -3,10 +3,9 @@
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { onMount } from 'svelte';
-  import { api, type Status } from '$lib/api';
   import Viewer from '$lib/Viewer.svelte';
   import { viewer } from '$lib/viewer-state.svelte';
-  import { live } from '$lib/live.svelte';
+  import { server, watchStatus, stageName } from '$lib/server.svelte';
   import { nav, isActive } from '$lib/nav';
   import { ui, initUi, setTheme, toasts, save } from '$lib/ui.svelte';
   import { chrome, typing } from '$lib/chrome.svelte';
@@ -26,29 +25,11 @@
   import Monitor from '@lucide/svelte/icons/monitor';
 
   let { children } = $props();
-  let status = $state<Status | null>(null);
+  const status = $derived(server.status);
 
   onMount(() => {
     initUi();
-    let alive = true;
-    let lastSig = '';
-    let lastBump = 0;
-    const tick = async () => {
-      try {
-        status = await api.status();
-        // Refresh open pages at most every 8 s while indexing, and once when it finishes.
-        const c = status.counts;
-        const sig = `${c.assets}:${c.with_gps}:${c.files}:${status.progress.running}`;
-        if (lastSig && sig !== lastSig && (!status.progress.running || Date.now() - lastBump > 8000)) {
-          live.tick++;
-          lastBump = Date.now();
-          lastSig = sig;
-        } else if (!lastSig) lastSig = sig;
-      } catch {}
-      if (alive) setTimeout(tick, status?.progress.running ? 1000 : 5000);
-    };
-    tick();
-    return () => (alive = false);
+    return watchStatus();
   });
 
   // Back gesture / button closes the viewer (it pushed a history entry when it opened).
@@ -119,7 +100,7 @@
     { v: 'dark', label: '深色', icon: Moon },
     { v: 'light', label: '浅色', icon: Sun }
   ] as const;
-  const stageShort = $derived(status?.progress.stage ?? '');
+  const stageShort = $derived(status ? stageName(status.progress) : '');
 </script>
 
 <svelte:window onkeydown={onkey} />

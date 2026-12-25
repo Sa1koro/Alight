@@ -4,6 +4,7 @@
   import { onMount } from 'svelte';
   import { media, type MediaSettings, type ToolsInfo } from './api';
   import { toast } from './ui.svelte';
+  import { refreshStatus } from './server.svelte';
   import { openViewer } from './viewer-state.svelte';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import CircleCheck from '@lucide/svelte/icons/circle-check';
@@ -33,11 +34,20 @@
     load();
   });
 
+  /** A different FFmpeg makes the server redo the thumbnails that depend on it: say so. */
+  const remade = (before: string | null) => {
+    const now = tools?.ffmpeg?.version ?? null;
+    if (!now || now === before) return '';
+    return `。${before ? 'FFmpeg 换了版本' : '找到了 FFmpeg'}，受影响的缩略图会在后台重新生成`;
+  };
   async function detect() {
     busy = 'detect';
+    const before = tools?.ffmpeg?.version ?? null;
     await load(true);
     busy = null;
-    if (!error) toast(tools?.problems.length ? '检测完成，仍有问题需要处理' : '检测完成，解码工具都正常');
+    if (!error) toast((tools?.problems.length ? '检测完成，仍有问题需要处理' : '检测完成，解码工具都正常') + remade(before));
+    // The check may have started a background pass and changed the picture addresses.
+    refreshStatus();
   }
   /** Switches and choices are saved as soon as they change. */
   async function set(patch: Partial<MediaSettings>) {
@@ -55,16 +65,18 @@
   const pathsDirty = $derived(!!cfg && (ffmpegPath.trim() !== cfg.ffmpeg_path || exiftoolPath.trim() !== cfg.exiftool_path));
   async function savePaths() {
     busy = 'save';
+    const before = tools?.ffmpeg?.version ?? null;
     try {
       cfg = await media.save({ ffmpeg_path: ffmpegPath.trim(), exiftool_path: exiftoolPath.trim() });
       ffmpegPath = cfg.ffmpeg_path;
       exiftoolPath = cfg.exiftool_path;
       tools = await media.tools(true);
-      toast('已保存并重新检测');
+      toast('已保存并重新检测' + remade(before));
     } catch (e) {
       toast(String(e), 'error');
     }
     busy = null;
+    refreshStatus();
   }
   async function retryThumbs() {
     busy = 'retry';
@@ -76,6 +88,7 @@
       toast(String(e), 'error');
     }
     busy = null;
+    refreshStatus();
   }
 
   const encoderName: Record<string, string> = {
@@ -141,11 +154,14 @@
     {#each tools.problems as p}
       <p class="problem"><CircleAlert size={16} /><span>{p}</span></p>
     {/each}
+    <!-- One line: a line break between two Chinese sentences would show as a space. -->
+    <p class="muted small">
+      升级或换了 FFmpeg 之后，重启栖光或点“重新检测”，HEIC、AVIF 这类靠它解码的图片会自动在后台重新生成缩略图，之前失败的也会再试一次。想把全部缩略图重做一遍，到<a href="/settings#cache">缓存</a>里点“重新生成”。
+    </p>
 
     <h3>浏览器播不了的视频</h3>
     <p class="muted small">
-      浏览器能直接播放的视频（H.264、多数 HEVC 等）原样播放，不做任何处理。播不了的（部分相机格式、AVI、MKV 等）第一次打开时转成 H.264，边转边播；
-      转好的文件存在缓存里，之后再看就能立刻播放和拖动进度。原文件不会被改动。
+      浏览器能直接播放的视频（H.264、多数 HEVC 等）原样播放，不做任何处理。播不了的（部分相机格式、AVI、MKV 等）第一次打开时转成 H.264，边转边播；转好的文件存在缓存里，之后再看就能立刻播放和拖动进度。原文件不会被改动。
     </p>
     <div class="row">
       <span class="lbl">转码用</span>
@@ -210,6 +226,8 @@
 <style>
   .md { display: flex; flex-direction: column; gap: 10px; }
   p { margin: 0; line-height: 1.65; }
+  p a { color: var(--accent); }
+  p a:hover { text-decoration: underline; }
   h3 { font-size: 13px; font-weight: 600; margin: 12px 0 0; }
   .tools { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; }
   .tool { display: flex; gap: 10px; flex: 1 1 260px; min-width: 0; line-height: 1.5; }

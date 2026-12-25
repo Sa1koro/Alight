@@ -281,6 +281,7 @@
       image.alt = '';
       image.loading = 'lazy';
       image.src = thumbUrl(cover);
+      image.dataset.id = String(cover);
       node.append(image);
       if (n > 1) {
         const badge = document.createElement('span');
@@ -307,6 +308,18 @@
     }
   }
 
+  // The markers are plain DOM, not template: when thumbnails were made again, their pictures are
+  // pointed at the new addresses by hand.
+  $effect(() => {
+    live.epoch;
+    for (const m of markers.values()) {
+      const im = m.getElement().querySelector('img') as HTMLImageElement | null;
+      const url = im?.dataset.id ? thumbUrl(Number(im.dataset.id)) : null;
+      if (im && url && im.getAttribute('src') !== url) im.src = url;
+    }
+  });
+
+  /** Ids of the photos inside the part of the map that is not covered by the panel. */
   function idsInView() {
     if (pts === null) return api.mapIds(activeQuery, viewport());
     const [west, south, east, north] = viewport();
