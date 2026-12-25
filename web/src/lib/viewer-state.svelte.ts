@@ -46,6 +46,14 @@ export async function leaveViewer(target: string) {
   }
   await goto(target);
 }
+/** The open photo left the view (deleted, hidden): go on to the next one, or close after the last. */
+export function dropCurrent() {
+  list = list.filter((id) => id !== viewer.id);
+  viewer.count = list.length;
+  if (!list.length) return closeViewer();
+  viewer.index = Math.min(viewer.index, list.length - 1);
+  viewer.id = list[viewer.index];
+}
 export function neighbour(delta: number): number | null {
   const j = viewer.index + delta;
   return j >= 0 && j < list.length ? list[j] : null;

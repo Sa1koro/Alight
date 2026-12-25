@@ -396,6 +396,8 @@ const post = <T>(url: string, body?: unknown) =>
 
 export const ops = {
   planQuarantine: (file_ids: number[], note?: string) => post<OpView>('/api/ops/quarantine-duplicates', { file_ids, note }),
+  /** Set whole photos aside in the quarantine, also when they are the only copy. */
+  planDelete: (asset_ids: number[]) => post<OpView>('/api/ops/delete', { asset_ids }),
   planMove: (asset_ids: number[], dest: string, note?: string) => post<OpView>('/api/ops/move', { asset_ids, dest, note }),
   list: () => req<OpSummary[]>('/api/ops'),
   get: (id: number) => req<OpView>(`/api/ops/${id}`),

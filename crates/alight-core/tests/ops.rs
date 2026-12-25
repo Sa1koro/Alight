@@ -1139,3 +1139,27 @@ fn an_interrupted_cross_drive_copy_removes_only_its_own_temporary_file() {
     assert!(!mount(&leftovers[0].1).exists(), "our own leftover is removed");
     assert!(mount(&leftovers[1].1).exists(), "a file that is not ours stays");
 }
+
+#[test]
+fn deleting_an_asset_sets_all_its_files_aside_and_keeps_its_tags() {
+    let f = setup();
+    let asset = asset_of(&f.lib, file_id(&f.lib, "a/solo.png"));
+    f.lib.tag_assets(&[asset], &["家人".into()], &[], "manual").unwrap();
+
+    let plan = f.lib.plan_delete(&[asset], Some("删除")).unwrap();
+    assert_eq!(plan.items.len(), 2, "the photo and its sidecar");
+    assert!(f.media.join("a/solo.png").exists(), "planning must not touch the disk");
+    assert_eq!(f.lib.execute_op(plan.id).unwrap().status, "done");
+    assert!(!f.media.join("a/solo.png").exists() && !f.media.join("a/solo.png.json").exists());
+    assert!(f.lib.plan_delete(&[asset], None).is_err(), "nothing left to delete");
+
+    // Emptying the quarantine does not take the only copy by default.
+    let purge = f.lib.plan_purge(&alight_core::purge::PurgeRequest { op_ids: vec![plan.id], ..Default::default() });
+    assert!(purge.map(|p| p.items.iter().all(|i| !i.src.ends_with("solo.png"))).unwrap_or(true));
+
+    assert_eq!(f.lib.undo_op(plan.id).unwrap().status, "done");
+    assert!(f.media.join("a/solo.png").exists() && f.media.join("a/solo.png.json").exists());
+    let c = f.lib.conn().unwrap();
+    let back = asset_of(&f.lib, file_id(&f.lib, "a/solo.png"));
+    assert_eq!(f.lib.asset_tags(&c, back).unwrap().len(), 1);
+}

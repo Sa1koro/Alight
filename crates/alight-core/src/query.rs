@@ -45,6 +45,8 @@ pub struct Filter {
     pub album: Option<String>,
     /// Minimum star rating 1..5.
     pub rating: Option<String>,
+    /// "only" = the hidden assets, which every other view leaves out.
+    pub hidden: Option<String>,
 }
 
 pub const VISIBLE: &str =
@@ -81,7 +83,10 @@ impl Filter {
 
     /// WHERE clause (always starts with the visibility rule) and its parameters.
     pub fn sql(&self) -> (String, Vec<Sql>) {
-        let mut w = vec![VISIBLE.to_string()];
+        let mut w = vec![match self.hidden.as_deref() {
+            Some("only") => VISIBLE.replacen("a.hidden = 0", "a.hidden = 1", 1),
+            _ => VISIBLE.to_string(),
+        }];
         let mut p: Vec<Sql> = Vec::new();
         let in_list = |w: &mut Vec<String>, p: &mut Vec<Sql>, col: &str, vals: Vec<String>, none_label: &str| {
             if vals.is_empty() {
@@ -434,6 +439,10 @@ mod tests {
         assert_eq!(at("中国"), [1]);
         assert_eq!(at("中国/浙江省/杭州市|日本"), [1, 2]);
         assert_eq!(at("(none)"), [3]);
+        c.execute("UPDATE asset SET hidden = 1 WHERE id = 2", []).unwrap();
+        assert_eq!(q("trip"), [1, 3]);
+        assert_eq!(find(Filter { hidden: Some("only".into()), ..Default::default() }), [2]);
+        c.execute("UPDATE asset SET hidden = 0", []).unwrap();
         let f = facets(
             &c,
             &Filter {

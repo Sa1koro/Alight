@@ -556,6 +556,27 @@ impl Library {
         Ok(v)
     }
 
+    /// Plan setting whole assets aside because the user does not want them any more, whether or not
+    /// another copy exists. Undoable like every quarantine; the files stay on the disk until the
+    /// quarantine is emptied, which by default leaves out files without another copy.
+    pub fn plan_delete(&self, asset_ids: &[i64], note: Option<&str>) -> Result<OpView> {
+        let files = {
+            let conn = self.conn()?;
+            let mut st = conn.prepare(
+                "SELECT id FROM file WHERE asset_id = ?1 AND state = 'present' ORDER BY role = 'primary' DESC, id LIMIT 1",
+            )?;
+            let mut files = Vec::with_capacity(asset_ids.len());
+            for id in asset_ids {
+                files.extend(st.query_row([id], |r| r.get::<_, i64>(0)).optional()?);
+            }
+            files
+        };
+        if files.is_empty() {
+            bail!("所选素材已经不在原位置");
+        }
+        self.plan_quarantine(&files, false, note)
+    }
+
     /// Plan moving whole assets (with RAW, Live Photo video, sidecars) into `dest`,
     /// which must be inside an added library folder on the same drive.
     pub fn plan_move(&self, asset_ids: &[i64], dest: &Path, note: Option<&str>) -> Result<OpView> {

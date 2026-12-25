@@ -256,6 +256,8 @@
     onopen={(id) => openViewer(id, allIds)}
     onsheet={(s) => (sheet = s)}
     onfavorite={(on) => bar?.favorite(on)}
+    onhide={(on) => bar?.hide(on)}
+    ondelete={() => bar?.remove()}
     onclose={() => (menu = null)}
   />
 {/if}

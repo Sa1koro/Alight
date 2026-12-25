@@ -1,7 +1,7 @@
 <script lang="ts">
   // Actions for the current multi-selection. Desktop: replaces the top bar. Phone: count on top,
   // big action buttons at the bottom (where the tab bar normally is).
-  import { org, type OpView } from './api';
+  import { org, ops, type OpView } from './api';
   import type { Selection } from './selection.svelte';
   import { ui, toast } from './ui.svelte';
   import { live } from './live.svelte';
@@ -22,6 +22,11 @@
   import HeartOff from '@lucide/svelte/icons/heart-off';
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import SendToAi from './ai/SendToAi.svelte';
+
+  import Trash from '@lucide/svelte/icons/trash-2';
+  import Eye from '@lucide/svelte/icons/eye';
+  import EyeOff from '@lucide/svelte/icons/eye-off';
+  import { filter } from './filter.svelte';
 
   let {
     selection,
@@ -63,11 +68,41 @@
     sheet = null;
   }
 
+  export async function hide(on: boolean) {
+    if (selection.loadingRange) return;
+    const ids = selection.list();
+    sheet = null;
+    try {
+      await org.update(ids, { hidden: on });
+      toast(on ? `已隐藏 ${ids.length} 项，可以在「相册 → 已隐藏」里找到` : `已恢复显示 ${ids.length} 项`);
+      selection.clear();
+      changed('meta');
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+  }
+  /** Nothing happens on the disk before the plan is confirmed in the dialog. */
+  export async function remove() {
+    if (selection.loadingRange || planning) return;
+    planning = true;
+    sheet = null;
+    try {
+      plan = await ops.planDelete(selection.list());
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+    planning = false;
+  }
+  let planning = $state(false);
+
   function onkey(e: KeyboardEvent) {
     if (typing(e) || viewer.id !== null || sheet || plan) return;
     if (e.key === 'Escape' && selection.active) {
       e.preventDefault();
       selection.clear();
+    } else if (e.key === 'Delete' && selection.active) {
+      e.preventDefault();
+      remove();
     } else if (e.key === 'a' && (e.ctrlKey || e.metaKey) && all.length) {
       e.preventDefault();
       selection.set(all, true);
@@ -94,6 +129,7 @@
       <button class="ghost" onclick={() => (sheet = 'tags')}><Tag size={17} />标签</button>
       <button class="ghost" onclick={() => (sheet = 'album')}><BookImage size={17} />加入相册</button>
       <button class="ghost" onclick={() => (sheet = 'ai')} title="写文案、回忆录，或让 AI 更了解你"><Sparkles size={17} />发送给 AI</button>
+      <button class="ghost" onclick={remove} disabled={planning} title="移进隔离区，可以撤销 (Del)"><Trash size={17} />删除</button>
       <button class="primary" onclick={() => (sheet = 'move')}><FolderInput size={17} />移动到文件夹…</button>
       <button class="icon" onclick={() => (sheet = 'more')} title="更多"><Ellipsis size={18} /></button>
     {/if}
@@ -104,7 +140,7 @@
       <button onclick={() => (sheet = 'tags')}><Tag size={22} /><span>标签</span></button>
       <button onclick={() => (sheet = 'album')}><BookImage size={22} /><span>相册</span></button>
       <button onclick={() => (sheet = 'ai')}><Sparkles size={22} /><span>AI</span></button>
-      <button onclick={() => (sheet = 'move')}><FolderInput size={22} /><span>移动</span></button>
+      <button onclick={remove} disabled={planning}><Trash size={22} /><span>删除</span></button>
       <button onclick={() => (sheet = 'more')}><Ellipsis size={22} /><span>更多</span></button>
     </div>
   {/if}
@@ -121,7 +157,13 @@
 {:else if sheet === 'more'}
   <Sheet title="更多操作" onclose={() => (sheet = null)} width={420}>
     <div class="menu">
+      {#if ui.compact}<button onclick={() => (sheet = 'move')}><FolderInput size={18} />移动到文件夹…</button>{/if}
       <button onclick={() => favorite(false)}><HeartOff size={18} />取消收藏</button>
+      {#if filter.f.hidden}
+        <button onclick={() => hide(false)}><Eye size={18} />恢复显示</button>
+      {:else}
+        <button onclick={() => hide(true)}><EyeOff size={18} />隐藏（不再出现在时间轴、地图和搜索里）</button>
+      {/if}
     </div>
   </Sheet>
 {/if}

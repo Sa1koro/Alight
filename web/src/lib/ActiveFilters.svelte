@@ -11,6 +11,7 @@
     const out: Chip[] = [];
     if (f.q) out.push({ label: `“${f.q}”`, clear: { q: undefined } });
     if (f.album) out.push({ label: `相册 · ${albumName ?? f.album}`, clear: { album: undefined } });
+    if (f.hidden) out.push({ label: '已隐藏', clear: { hidden: undefined } });
     if (f.kind?.length) out.push({ label: f.kind.map((k) => kindNames[k] ?? k).join('、'), clear: { kind: [] } });
     if (f.favorite) out.push({ label: '收藏', clear: { favorite: undefined } });
     if (f.from || f.to) out.push({ label: f.from === f.to ? f.from! : `${f.from ?? '…'} ~ ${f.to ?? '…'}`, clear: { from: undefined, to: undefined } });

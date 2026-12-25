@@ -184,6 +184,7 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         .merge(mcp::router())
         .route("/api/ops", get(list_ops))
         .route("/api/ops/quarantine-duplicates", post(plan_quarantine))
+        .route("/api/ops/delete", post(plan_delete))
         .route("/api/ops/move", post(plan_move))
         .route("/api/ops/purge", post(plan_purge))
         .route("/api/quarantine", get(quarantine))
@@ -707,6 +708,8 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
             })
             .collect::<Vec<_>>();
         let mut asset = asset;
+        asset["hidden"] = json!(c.query_row("SELECT hidden FROM asset WHERE id = ?1", [id], |r| r
+            .get::<_, i64>(0))? != 0);
         asset["place"] = json!(alight_core::places::of_asset(&c, id)?);
         asset["tags"] = json!(lib.asset_tags(&c, id)?);
         asset["notes"] = json!(c.query_row("SELECT notes FROM asset WHERE id = ?1", [id], |r| r
@@ -901,6 +904,17 @@ struct QuarantineReq {
 
 async fn plan_quarantine(State(lib): State<AppState>, Json(b): Json<QuarantineReq>) -> ApiResult<Json<Value>> {
     let v = blocking(move || lib.plan_quarantine(&b.file_ids, true, b.note.as_deref())).await?;
+    Ok(Json(json!(v)))
+}
+
+#[derive(Deserialize)]
+struct DeleteReq {
+    asset_ids: Vec<i64>,
+}
+
+/// "Delete" in the UI: plan setting the assets aside in the quarantine.
+async fn plan_delete(State(lib): State<AppState>, Json(b): Json<DeleteReq>) -> ApiResult<Json<Value>> {
+    let v = blocking(move || lib.plan_delete(&b.asset_ids, Some("手动删除"))).await?;
     Ok(Json(json!(v)))
 }
 

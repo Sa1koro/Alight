@@ -8,12 +8,13 @@
   // element's real size instead of a transform scale, so it stays sharp at any zoom in every browser.
   import { onDestroy, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
-  import { api, org, viewUrl, viewFullUrl, thumbUrl, fileUrl, fmtBytes, fmtDuration, placePath, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
-  import { viewer, closeViewer as close, leaveViewer as leave, step, neighbour } from './viewer-state.svelte';
+  import { api, org, ops, type OpView, viewUrl, viewFullUrl, thumbUrl, fileUrl, fmtBytes, fmtDuration, placePath, dateSourceLabel, kindLabel, type AssetDetail, type FileInfo, type StreamStatus } from './api';
+  import { viewer, closeViewer as close, leaveViewer as leave, step, neighbour, dropCurrent } from './viewer-state.svelte';
   import { filter } from './filter.svelte';
   import { chrome } from './chrome.svelte';
   import { live } from './live.svelte';
   import { ui, copyText, toast } from './ui.svelte';
+  import OpDialog from './OpDialog.svelte';
   import MiniMap from './MiniMap.svelte';
   import TagSheet from './TagSheet.svelte';
   import AlbumSheet from './AlbumSheet.svelte';
@@ -23,6 +24,9 @@
   import ArrowUpRight from '@lucide/svelte/icons/arrow-up-right';
   import ChevronLeft from '@lucide/svelte/icons/chevron-left';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import Trash from '@lucide/svelte/icons/trash-2';
+  import Eye from '@lucide/svelte/icons/eye';
+  import EyeOff from '@lucide/svelte/icons/eye-off';
   import Heart from '@lucide/svelte/icons/heart';
   import Info from '@lucide/svelte/icons/info';
   import Star from '@lucide/svelte/icons/star';
@@ -132,6 +136,42 @@
       saved();
     } catch (e) {
       asset.rating = old;
+      toast(String(e), 'error');
+    }
+  }
+  let plan = $state<OpView | null>(null);
+  async function remove() {
+    if (!a || plan) return;
+    const cur = a.id;
+    sheet = null;
+    try {
+      const p = await ops.planDelete([cur]);
+      if (viewer.id === cur) plan = p;
+      else ops.discard(p.id).catch(() => {});
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+  }
+  function planClosed(changed: boolean) {
+    plan = null;
+    if (!changed) return;
+    saved();
+    // Undone in the same dialog: the photo is still there.
+    const cur = id;
+    api.asset(cur).then((d) => {
+      if (viewer.id === cur && !d.files.some((f) => f.state === 'present')) dropCurrent();
+    }, () => viewer.id === cur && dropCurrent());
+  }
+  async function hide(on: boolean) {
+    if (!a) return;
+    const cur = a.id;
+    sheet = null;
+    try {
+      await org.update([cur], { hidden: on });
+      saved();
+      toast(on ? '已隐藏，可以在「相册 → 已隐藏」里找到' : '已恢复显示');
+      if (viewer.id === cur) dropCurrent();
+    } catch (e) {
       toast(String(e), 'error');
     }
   }
@@ -760,7 +800,7 @@
 
   function onkey(e: KeyboardEvent) {
     const t = e.target as HTMLElement;
-    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || sheet) return;
+    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || sheet || plan) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     const { my } = limits(target.s);
@@ -788,6 +828,8 @@
     else if (k === '+' || k === '=') zoomAt(target.s * 1.4, 0, 0, 160);
     else if (k === '-') zoomAt(target.s / 1.4, 0, 0, 160);
     else if (k === 't') sheet = 'tags';
+    else if (k === 'Delete') remove();
+    else if (k === 'h') hide(!a?.hidden);
     else return;
     e.preventDefault();
   }
@@ -1033,6 +1075,7 @@
       {#if a}
         <button class="icon" class:fav={a.favorite} onclick={() => setFavorite(!a.favorite)} title="收藏 (S)"><Heart size={20} fill={a.favorite ? 'currentColor' : 'none'} /></button>
         <button class="icon" onclick={() => (sheet = 'tags')} title="标签 (T)"><Tag size={19} /></button>
+        <button class="icon" onclick={remove} title="删除：移进隔离区，可以撤销 (Del)"><Trash size={19} /></button>
       {/if}
       <button class="icon" class:on={infoOpen} onclick={toggleInfo} title="信息 (I)"><Info size={20} /></button>
       <button class="icon" onclick={() => document.documentElement.requestFullscreen?.()} title="全屏 (F)"><Maximize size={18} /></button>
@@ -1048,6 +1091,7 @@
       <button onclick={() => (sheet = 'tags')}><Tag size={22} /><span>标签</span></button>
       <button onclick={() => (sheet = 'album')}><BookImage size={22} /><span>相册</span></button>
       <button onclick={() => (infoOpen = true)}><Info size={22} /><span>信息</span></button>
+      <button onclick={remove}><Trash size={22} /><span>删除</span></button>
     </footer>
   {/if}
 
@@ -1167,6 +1211,7 @@
   {/if}
 </div>
 
+{#if plan}<OpDialog {plan} onclose={planClosed} />{/if}
 {#if sheet === 'tags' && a}
   <TagSheet ids={[a.id]} current={a.tags ?? []} onclose={(c) => ((sheet = null), c && reloadDetail())} />
 {:else if sheet === 'album' && a}
@@ -1189,6 +1234,7 @@
       {#if day}<button onclick={() => ((sheet = null), showDay())}><Calendar size={18} />在时间轴上看这一天</button>{/if}
       {#if gps}<button onclick={() => ((sheet = null), showMap())}><MapPin size={18} />在地图上查看</button>{/if}
       <button onclick={() => (sheet = 'album')}><BookImage size={18} />加入相册…</button>
+      {#if a}<button onclick={() => hide(!a.hidden)}>{#if a.hidden}<Eye size={18} />恢复显示{:else}<EyeOff size={18} />隐藏（不再出现在时间轴、地图和搜索里）{/if}</button>{/if}
     </div>
   </Sheet>
 {/if}

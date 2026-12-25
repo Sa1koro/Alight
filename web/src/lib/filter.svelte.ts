@@ -19,6 +19,8 @@ export type Filter = {
   album?: string;
   /** Minimum star rating. */
   rating?: string;
+  /** 'only' = the hidden photos, which no other view shows. */
+  hidden?: string;
 };
 
 export const filter = $state<{ f: Filter }>({ f: {} });

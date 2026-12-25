@@ -16,12 +16,19 @@
   import MapPin from '@lucide/svelte/icons/map-pin';
   import Download from '@lucide/svelte/icons/download';
 
+  import Trash from '@lucide/svelte/icons/trash-2';
+  import Eye from '@lucide/svelte/icons/eye';
+  import EyeOff from '@lucide/svelte/icons/eye-off';
+  import { filter } from './filter.svelte';
+
   let {
     menu,
     selection,
     onopen,
     onsheet,
     onfavorite,
+    onhide,
+    ondelete,
     onclose
   }: {
     menu: { id: number; x: number; y: number };
@@ -29,6 +36,8 @@
     onopen: (id: number) => void;
     onsheet: (s: 'tags' | 'album' | 'move') => void;
     onfavorite: (on: boolean) => void;
+    onhide: (on: boolean) => void;
+    ondelete: () => void;
     onclose: () => void;
   } = $props();
 
@@ -82,7 +91,12 @@
     { label: '复制文件路径', icon: Copy, action: copyPath },
     { label: '在文件夹中显示', icon: FolderOpen, action: showFolder },
     { label: '在地图上查看', icon: MapPin, action: showMap },
-    { label: '下载原文件', icon: Download, action: download }
+    { label: '下载原文件', icon: Download, action: download },
+    'sep',
+    filter.f.hidden
+      ? { label: n > 1 ? `恢复显示 ${n} 项` : '恢复显示', icon: Eye, action: () => onhide(false) }
+      : { label: n > 1 ? `隐藏 ${n} 项` : '隐藏', icon: EyeOff, action: () => onhide(true) },
+    { label: n > 1 ? `删除 ${n} 项…` : '删除…', icon: Trash, action: ondelete, hint: 'Del' }
   ]);
 </script>
 
