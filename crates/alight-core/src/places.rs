@@ -148,6 +148,81 @@ impl<'a> Places<'a> {
     }
 }
 
+fn middle<'a>(at: impl Iterator<Item = &'a [f32; 3]>) -> [f64; 3] {
+    // Not divided: only the direction matters.
+    at.fold([0.0; 3], |s, p| std::array::from_fn(|k| s[k] + p[k] as f64))
+}
+
+/// Where the entries are densest. A Chinese city covers a whole prefecture, and the middle of that
+/// is often a mountain far from the city itself.
+fn downtown(at: &[[f32; 3]]) -> [f64; 3] {
+    const NEAR: f32 = 15.0 / 6371.0;
+    let near = |a: &[f32; 3], b: &[f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>() < NEAR * NEAR;
+    let best = at.iter().max_by_key(|a| at.iter().filter(|b| near(a, b)).count());
+    best.map_or([0.0; 3], |a| middle(at.iter().filter(|b| near(a, b))))
+}
+
+/// A place to jump to on the map.
+#[derive(Debug, Serialize)]
+pub struct Hit {
+    /// Names from the largest to the smallest, joined with '/'.
+    pub path: String,
+    /// 0 country .. 3 district
+    pub level: usize,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+impl Places<'_> {
+    /// Places whose name contains the last word, inside places that contain the others
+    /// ("杭州 西湖"). Exact names first, then the larger places.
+    pub fn search(&self, q: &str, limit: usize) -> Vec<Hit> {
+        let words: Vec<String> = q.split_whitespace().map(str::to_lowercase).collect();
+        let Some((last, rest)) = words.split_last() else {
+            return Vec::new();
+        };
+        // path -> (rank, level, positions of the entries)
+        let mut groups: HashMap<String, (usize, usize, Vec<[f32; 3]>)> = HashMap::new();
+        for e in &self.entries {
+            let names = [e.country, e.state, e.city, e.district].map(str::to_lowercase);
+            let latin = e.latin.to_lowercase();
+            // The Latin name belongs to the smallest level the entry has.
+            let smallest = names.iter().rposition(|n| !n.is_empty()).unwrap_or(0);
+            let named =
+                |l: usize| (!names[l].is_empty() && names[l].contains(last)) || (l == smallest && latin.contains(last));
+            let Some(level) = (0..4).find(|&l| named(l)) else {
+                continue;
+            };
+            if !rest.iter().all(|w| names[..=level].iter().any(|n| n.contains(w))) {
+                continue;
+            }
+            let path = Place::join(&[e.country, e.state, e.city, e.district][..=level]);
+            let bare = names[level].trim_end_matches(['市', '区', '县', '省']);
+            let exact = names[level] == *last || bare == last || (level == smallest && latin == *last);
+            groups
+                .entry(path)
+                .or_insert_with(|| (if exact { level } else { 4 + level }, level, Vec::new()))
+                .2
+                .push(e.at);
+        }
+        let mut hits: Vec<_> = groups.into_iter().collect();
+        // Many known places inside: the better known one.
+        hits.sort_by(|(pa, a), (pb, b)| (a.0, b.2.len(), pa).cmp(&(b.0, a.2.len(), pb)));
+        hits.truncate(limit);
+        hits.into_iter()
+            .map(|(path, (_, level, at))| {
+                let [x, y, z] = if level >= 2 { downtown(&at) } else { middle(at.iter()) };
+                Hit {
+                    path,
+                    level,
+                    latitude: z.atan2(x.hypot(y)).to_degrees(),
+                    longitude: y.atan2(x).to_degrees(),
+                }
+            })
+            .collect()
+    }
+}
+
 /// Run `f` with the place data unpacked; it takes about 30 MB, so it is not kept.
 pub fn with_places<R>(f: impl FnOnce(&Places) -> Result<R>) -> Result<R> {
     let text = unpack()?;
@@ -264,6 +339,25 @@ mod tests {
             assert_eq!(at(95.0, 10.0), "");
             // Both sides of the date line see the same Fijian islands.
             assert!(at(-16.8, 179.99).starts_with("斐济") && at(-16.8, -179.99).starts_with("斐济"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn search_by_name() {
+        with_places(|p| {
+            let first = |q: &str| p.search(q, 5).into_iter().next().unwrap();
+            let h = first("杭州");
+            assert_eq!((h.path.as_str(), h.level), ("中国/浙江省/杭州市", 2));
+            assert!(
+                (h.latitude - 30.27).abs() < 0.12 && (h.longitude - 120.16).abs() < 0.15,
+                "{h:?}"
+            );
+            assert_eq!(first("杭州 西湖").path, "中国/浙江省/杭州市/西湖区");
+            assert!(first("Kyoto").path.starts_with("日本/京都府"));
+            assert_eq!(first("日本").path, "日本");
+            assert!(p.search("  ", 5).is_empty() && p.search("没有这个地方", 5).is_empty());
             Ok(())
         })
         .unwrap();

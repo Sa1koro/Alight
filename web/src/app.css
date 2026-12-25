@@ -86,7 +86,7 @@ button.icon.on { color: var(--accent); background: var(--accent-soft); }
 button.link { background: none; border: 0; color: var(--accent); padding: 4px 2px; }
 button.link:hover:not(:disabled) { background: none; text-decoration: underline; }
 
-input[type=text], input[type=search], input[type=date], input:not([type]), select, textarea {
+input[type=text], input[type=search], input[type=date], input[type=datetime-local], input[type=number], input:not([type]), select, textarea {
   font: inherit; color: var(--text); background: var(--bg-2); border: 1px solid var(--line);
   border-radius: var(--radius-s); padding: 8px 12px; min-width: 0; transition: border-color .15s, background .15s; }
 input:focus, select:focus, textarea:focus { border-color: var(--accent); outline: none; }

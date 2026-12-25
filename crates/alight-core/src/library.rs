@@ -18,7 +18,7 @@ use crate::media::MediaClass;
 use crate::metadata::{self, ExifTool, Extracted};
 use crate::progress::Progress;
 use crate::scanner::{self, RootRef};
-use crate::{dedupe, paths, thumbs, tools, volume};
+use crate::{dedupe, edits, paths, thumbs, tools, volume};
 
 pub struct Library {
     pub dir: PathBuf,
@@ -705,6 +705,24 @@ impl Library {
                     tx.last_insert_rowid()
                 }
             };
+            let donors = || members.iter().filter_map(|m| m.inherit_id).filter(|&id| id != asset_id);
+            for donor in donors() {
+                edits::merge(&tx, donor, asset_id)?;
+            }
+            let facts = edits::reconcile(
+                &tx,
+                asset_id,
+                edits::Facts {
+                    utc: best.as_ref().map(|b| b.utc.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                    local: best.as_ref().map(|b| b.local.format("%Y-%m-%dT%H:%M:%S").to_string()),
+                    offset_min: best.as_ref().and_then(|b| b.offset_min),
+                    source: best.as_ref().map(|b| b.source.to_string()),
+                    confidence: best.as_ref().map(|b| b.confidence as i64).unwrap_or(0),
+                    lat: gps.map(|g| g.0),
+                    lon: gps.map(|g| g.1),
+                    alt: gps.and_then(|g| g.2),
+                },
+            )?;
             tx.prepare_cached(
                 "UPDATE asset SET kind = ?2, taken_at_utc = ?3, taken_at_local = ?4, tz_offset_min = ?5, date_source = ?6,
                    date_confidence = ?7, width = ?8, height = ?9, orientation = ?10, duration_ms = ?11, latitude = ?12,
@@ -717,18 +735,18 @@ impl Library {
             .execute(params![
                     asset_id,
                     g.kind,
-                    best.as_ref().map(|b| b.utc.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-                    best.as_ref().map(|b| b.local.format("%Y-%m-%dT%H:%M:%S").to_string()),
-                    best.as_ref().and_then(|b| b.offset_min),
-                    best.as_ref().map(|b| b.source),
-                    best.as_ref().map(|b| b.confidence).unwrap_or(0),
+                    facts.utc,
+                    facts.local,
+                    facts.offset_min,
+                    facts.source,
+                    facts.confidence,
                     prim.ex.width,
                     prim.ex.height,
                     prim.ex.orientation,
                     duration,
-                    gps.map(|g| g.0),
-                    gps.map(|g| g.1),
-                    gps.and_then(|g| g.2),
+                    facts.lat,
+                    facts.lon,
+                    facts.alt,
                     first(&|e| e.make.clone()),
                     first(&|e| e.model.clone()),
                     first(&|e| e.lens.clone()),
@@ -748,7 +766,7 @@ impl Library {
                 tx.prepare_cached("UPDATE file SET asset_id = ?2, role = ?3 WHERE id = ?1")?
                     .execute(params![fid, asset_id, role])?;
             }
-            for donor in members.iter().filter_map(|m| m.inherit_id).filter(|&id| id != asset_id) {
+            for donor in donors() {
                 merge_annotations(&tx, donor, asset_id)?;
             }
         }

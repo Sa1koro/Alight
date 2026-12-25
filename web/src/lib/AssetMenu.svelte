@@ -17,6 +17,7 @@
   import Download from '@lucide/svelte/icons/download';
 
   import Trash from '@lucide/svelte/icons/trash-2';
+  import CalendarClock from '@lucide/svelte/icons/calendar-clock';
   import Eye from '@lucide/svelte/icons/eye';
   import EyeOff from '@lucide/svelte/icons/eye-off';
   import { filter } from './filter.svelte';
@@ -34,7 +35,7 @@
     menu: { id: number; x: number; y: number };
     selection: Selection;
     onopen: (id: number) => void;
-    onsheet: (s: 'tags' | 'album' | 'move') => void;
+    onsheet: (s: 'tags' | 'album' | 'move' | 'edit') => void;
     onfavorite: (on: boolean) => void;
     onhide: (on: boolean) => void;
     ondelete: () => void;
@@ -86,6 +87,7 @@
     { label: n > 1 ? `收藏 ${n} 项` : '收藏', icon: Heart, action: () => onfavorite(true) },
     { label: '标签…', icon: Tag, action: () => onsheet('tags') },
     { label: '加入相册…', icon: BookImage, action: () => onsheet('album') },
+    { label: n > 1 ? `修改 ${n} 项的时间和位置…` : '修改时间和位置…', icon: CalendarClock, action: () => onsheet('edit') },
     { label: n > 1 ? `移动 ${n} 项到文件夹…` : '移动到文件夹…', icon: FolderInput, action: () => onsheet('move') },
     'sep',
     { label: '复制文件路径', icon: Copy, action: copyPath },

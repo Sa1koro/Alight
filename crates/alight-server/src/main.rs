@@ -710,6 +710,7 @@ async fn asset_detail(State(lib): State<AppState>, Path(id): Path<i64>) -> ApiRe
         let mut asset = asset;
         asset["hidden"] = json!(c.query_row("SELECT hidden FROM asset WHERE id = ?1", [id], |r| r
             .get::<_, i64>(0))? != 0);
+        asset["edited"] = json!(alight_core::edits::of_asset(&c, id)?);
         asset["place"] = json!(alight_core::places::of_asset(&c, id)?);
         asset["tags"] = json!(lib.asset_tags(&c, id)?);
         asset["notes"] = json!(c.query_row("SELECT notes FROM asset WHERE id = ?1", [id], |r| r

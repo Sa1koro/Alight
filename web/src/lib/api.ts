@@ -204,6 +204,13 @@ const send = <T>(method: string, url: string, body?: unknown) =>
   });
 
 /** Library-only organisation (tags, albums, favourites): stored in the database, never on media disks. */
+export type TimeEdit = { set: string } | { shift: number } | 'reset';
+/** WGS-84 coordinates. */
+export type PlaceEdit = { set: { lat: number; lon: number } } | 'remove' | 'reset';
+export type LocatedNeighbour = { asset_id: number; latitude: number; longitude: number; place: PlaceName | null; minutes: number };
+/** `level`: 0 country .. 3 district. */
+export type PlaceHit = { path: string; level: number; latitude: number; longitude: number };
+
 export const org = {
   tags: () => req<Tag[]>('/api/tags'),
   createTag: (name: string, color?: string) => send<{ id: number }>('POST', '/api/tags', { name, color }),
@@ -212,6 +219,11 @@ export const org = {
   tagAssets: (asset_ids: number[], add: string[], remove: number[] = []) => send('POST', '/api/assets/tags', { asset_ids, add, remove }),
   update: (asset_ids: number[], patch: { favorite?: boolean; rating?: number; notes?: string; hidden?: boolean }) =>
     send('POST', '/api/assets/update', { asset_ids, ...patch }),
+  /** Correct capture time and position. Kept in the library; the files are not written. */
+  edit: (asset_ids: number[], patch: { time?: TimeEdit; place?: PlaceEdit }) =>
+    send<{ changed: number }>('POST', '/api/assets/edit', { asset_ids, ...patch }),
+  locatedAround: (id: number) => req<LocatedNeighbour[]>(`/api/assets/${id}/located-around`),
+  searchPlaces: (q: string) => req<PlaceHit[]>(`/api/places/search?q=${encodeURIComponent(q)}`),
   albums: () => req<Album[]>('/api/albums'),
   createAlbum: (name: string) => send<{ id: number }>('POST', '/api/albums', { name }),
   renameAlbum: (id: number, name: string) => send('PATCH', `/api/albums/${id}`, { name }),
@@ -327,7 +339,8 @@ export const dateSourceLabel: Record<string, string> = {
   filename: '文件名',
   filename_date: '文件名（仅日期）',
   filename_epoch: '文件名时间戳',
-  mtime: '文件修改时间（不可靠）'
+  mtime: '文件修改时间（不可靠）',
+  manual: '手动修改'
 };
 
 export const kindLabel: Record<string, string> = {

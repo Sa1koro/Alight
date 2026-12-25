@@ -130,6 +130,11 @@ fn build(local: NaiveDateTime, off: Option<FixedOffset>, source: &'static str, c
     }
 }
 
+/// Wall-clock time to UTC, in the zone of this computer when the offset is not known.
+pub fn to_utc(local: NaiveDateTime, offset_min: Option<i32>) -> DateTime<Utc> {
+    build(local, offset_min.and_then(|m| FixedOffset::east_opt(m * 60)), "manual", 3).utc
+}
+
 /// Camera default clocks and epoch zero show up as 1970, 1980, 2000-01-01 and so on.
 fn plausible(dt: &NaiveDateTime) -> bool {
     let max = (Utc::now() + chrono::Duration::days(2)).naive_utc();

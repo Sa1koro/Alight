@@ -11,6 +11,7 @@ pub mod dates;
 pub mod db;
 pub mod dedupe;
 pub mod eagle;
+pub mod edits;
 pub mod fsops;
 pub mod gate;
 pub mod grouping;

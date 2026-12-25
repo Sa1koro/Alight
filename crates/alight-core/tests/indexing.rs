@@ -236,3 +236,69 @@ fn ai_attachments_follow_edits_and_ignore_obsolete_or_unavailable_files() {
     f.lib.remove_root(f.lib.roots().unwrap()[0].id).unwrap();
     assert!(preview().is_none());
 }
+
+#[test]
+fn corrected_time_and_place_survive_rescans_and_can_be_taken_back() {
+    use alight_core::edits::{of_asset, PlaceEdit, TimeEdit};
+    let f = Fixture::new();
+    f.photo("IMG_20200105_080000.jpg", 20, [10, 20, 30]);
+    f.photo("IMG_20200105_090000.jpg", 20, [30, 20, 10]);
+    f.scan();
+    let (a, b) = (f.asset("IMG_20200105_080000.jpg"), f.asset("IMG_20200105_090000.jpg"));
+    let c = f.lib.conn().unwrap();
+    type Row = (String, String, Option<f64>);
+    let row = |id: i64| -> Row {
+        c.query_row(
+            "SELECT taken_at_local, date_source, latitude FROM asset WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    let bytes = fs::read(f.media.join("IMG_20200105_080000.jpg")).unwrap();
+    let west_lake = PlaceEdit::Set {
+        lat: 30.2467,
+        lon: 120.1485,
+    };
+
+    let n = f
+        .lib
+        .edit_assets(&[a, b], Some(&TimeEdit::Shift(-3600)), Some(&west_lake));
+    assert_eq!(n.unwrap(), 2);
+    let want: Row = ("2020-01-05T07:00:00".into(), "manual".into(), Some(30.2467));
+    assert_eq!(row(a), want);
+    assert_eq!(row(b).0, "2020-01-05T08:00:00");
+    assert_eq!(alight_core::places::of_asset(&c, a).unwrap().unwrap().city, "杭州市");
+
+    // A full regrouping of the folder, and a new neighbour in it, keep the corrections.
+    f.photo("IMG_20200105_100000.jpg", 20, [1, 2, 3]);
+    f.scan();
+    assert_eq!(row(a), want);
+    let kept = of_asset(&c, a).unwrap().unwrap();
+    assert!(kept.time && kept.location);
+    assert_eq!(kept.file_taken_local.as_deref(), Some("2020-01-05T08:00:00"));
+
+    // The third photo has no position: the corrected one next to it is offered.
+    let near = f.lib.located_around(f.asset("IMG_20200105_100000.jpg")).unwrap();
+    assert_eq!((near.len(), near[0].asset_id, near[0].minutes), (1, b, -120));
+
+    // Each part goes back on its own.
+    f.lib.edit_assets(&[a], None, Some(&PlaceEdit::Remove)).unwrap();
+    assert_eq!(row(a), (want.0.clone(), want.1.clone(), None));
+    f.lib.edit_assets(&[a], Some(&TimeEdit::Reset), None).unwrap();
+    assert_eq!(row(a), ("2020-01-05T08:00:00".into(), "filename".into(), None));
+    f.lib.edit_assets(&[a], None, Some(&PlaceEdit::Reset)).unwrap();
+    assert!(of_asset(&c, a).unwrap().is_none());
+    f.lib
+        .edit_assets(&[a], Some(&TimeEdit::Set("1958-10-01T09:30".into())), None)
+        .unwrap();
+    assert_eq!(row(a).0, "1958-10-01T09:30:00");
+
+    let out_of_range = PlaceEdit::Set { lat: 95.0, lon: 0.0 };
+    assert!(f.lib.edit_assets(&[a], None, Some(&out_of_range)).is_err());
+    assert!(f
+        .lib
+        .edit_assets(&[a], Some(&TimeEdit::Set("昨天".into())), None)
+        .is_err());
+    assert_eq!(fs::read(f.media.join("IMG_20200105_080000.jpg")).unwrap(), bytes);
+}

@@ -11,6 +11,7 @@
   import OpDialog from './OpDialog.svelte';
   import TagSheet from './TagSheet.svelte';
   import AlbumSheet from './AlbumSheet.svelte';
+  import EditSheet from './EditSheet.svelte';
   import Sheet from './Sheet.svelte';
   import X from '@lucide/svelte/icons/x';
   import Heart from '@lucide/svelte/icons/heart';
@@ -24,6 +25,7 @@
   import SendToAi from './ai/SendToAi.svelte';
 
   import Trash from '@lucide/svelte/icons/trash-2';
+  import CalendarClock from '@lucide/svelte/icons/calendar-clock';
   import Eye from '@lucide/svelte/icons/eye';
   import EyeOff from '@lucide/svelte/icons/eye-off';
   import { filter } from './filter.svelte';
@@ -40,7 +42,7 @@
     /** Data changed (favourite, tags, files moved): reload what is on screen. */
     onchanged?: (kind: 'meta' | 'files') => void;
     /** Open action sheet; bindable so a context menu can open one. */
-    sheet?: 'tags' | 'album' | 'move' | 'more' | 'ai' | null;
+    sheet?: 'tags' | 'album' | 'move' | 'more' | 'ai' | 'edit' | null;
   } = $props();
 
   let plan = $state<OpView | null>(null);
@@ -150,6 +152,8 @@
   <TagSheet ids={selection.list()} onclose={(saved) => ((sheet = null), saved && changed('meta'))} />
 {:else if sheet === 'album'}
   <AlbumSheet ids={selection.list()} onclose={(saved) => ((sheet = null), saved && changed('meta'))} />
+{:else if sheet === 'edit'}
+  <EditSheet ids={selection.list()} onclose={(saved) => ((sheet = null), saved && changed('meta'))} />
 {:else if sheet === 'move'}
   <MoveDialog ids={selection.list()} onclose={() => (sheet = null)} onplan={(p) => ((sheet = null), (plan = p))} />
 {:else if sheet === 'ai'}
@@ -158,6 +162,7 @@
   <Sheet title="更多操作" onclose={() => (sheet = null)} width={420}>
     <div class="menu">
       {#if ui.compact}<button onclick={() => (sheet = 'move')}><FolderInput size={18} />移动到文件夹…</button>{/if}
+      <button onclick={() => (sheet = 'edit')}><CalendarClock size={18} />修改时间和位置…</button>
       <button onclick={() => favorite(false)}><HeartOff size={18} />取消收藏</button>
       {#if filter.f.hidden}
         <button onclick={() => hide(false)}><Eye size={18} />恢复显示</button>

@@ -18,6 +18,7 @@
   import MiniMap from './MiniMap.svelte';
   import TagSheet from './TagSheet.svelte';
   import AlbumSheet from './AlbumSheet.svelte';
+  import EditSheet from './EditSheet.svelte';
   import Sheet from './Sheet.svelte';
   import X from '@lucide/svelte/icons/x';
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
@@ -37,6 +38,8 @@
   import FolderOpen from '@lucide/svelte/icons/folder-open';
   import MapPin from '@lucide/svelte/icons/map-pin';
   import Camera from '@lucide/svelte/icons/camera';
+  import Pencil from '@lucide/svelte/icons/pencil';
+  import CalendarClock from '@lucide/svelte/icons/calendar-clock';
   import Calendar from '@lucide/svelte/icons/calendar';
   import FileIcon from '@lucide/svelte/icons/file';
   import BookImage from '@lucide/svelte/icons/book-image';
@@ -62,7 +65,7 @@
   let showRaw = $state<number | null>(null);
   let infoOpen = $state(!ui.compact && (localStorage.getItem('alight.viewerInfo') ?? 'true') === 'true');
   let chromeOn = $state(true);
-  let sheet = $state<'tags' | 'album' | 'more' | null>(null);
+  let sheet = $state<'tags' | 'album' | 'more' | 'edit' | null>(null);
   let notes = $state('');
   // Per picture: load state of the full image, and what we know about its shape so far.
   let fullOk = $state(false);
@@ -1127,9 +1130,9 @@
             <Calendar size={18} />
             <div>
               {#if day}
-                <div><button class="jump" onclick={showDay} title="跳到时间轴上的这一天">{fmtTaken(a.taken_at_local)}<ArrowUpRight size={13} /></button> <span class="clock">{fmtClock(a.taken_at_local, a.tz_offset_min)}</span></div>
+                <div><button class="jump" onclick={showDay} title="跳到时间轴上的这一天">{fmtTaken(a.taken_at_local)}<ArrowUpRight size={13} /></button> <span class="clock">{fmtClock(a.taken_at_local, a.tz_offset_min)}</span>{@render pencil('修改拍摄时间')}</div>
               {:else}
-                <div>时间未知</div>
+                <div>时间未知{@render pencil('设置拍摄时间')}</div>
               {/if}
               <div class="muted small" class:warn={a.date_confidence === 0}>来源：{dateSourceLabel[a.date_source] ?? a.date_source ?? '无'}</div>
             </div>
@@ -1169,8 +1172,12 @@
                   <div class="muted small">{[a.place.state, a.place.country].filter(Boolean).join('，')}</div>
                 {/if}
                 <button class="jump" class:muted={a.place} class:small={a.place} onclick={showMap} title="在地图上查看这一带的照片">{gps.lat.toFixed(5)}, {gps.lon.toFixed(5)}<ArrowUpRight size={13} /></button>
+                {@render pencil('修改位置')}
+                {#if a.edited?.location}<div class="muted small">位置来源：手动修改</div>{/if}
               </div>
             </li>
+          {:else}
+            <li><MapPin size={18} /><div><button class="jump muted" onclick={() => (sheet = 'edit')}>添加位置</button></div></li>
           {/if}
         </ul>
       {/if}
@@ -1211,11 +1218,17 @@
   {/if}
 </div>
 
+{#snippet pencil(label: string)}
+  <button class="pen" onclick={() => (sheet = 'edit')} title={label} aria-label={label}><Pencil size={13} /></button>
+{/snippet}
+
 {#if plan}<OpDialog {plan} onclose={planClosed} />{/if}
 {#if sheet === 'tags' && a}
   <TagSheet ids={[a.id]} current={a.tags ?? []} onclose={(c) => ((sheet = null), c && reloadDetail())} />
 {:else if sheet === 'album' && a}
   <AlbumSheet ids={[a.id]} onclose={(c) => ((sheet = null), c && reloadDetail())} />
+{:else if sheet === 'edit' && a}
+  <EditSheet ids={[a.id]} onclose={(c) => ((sheet = null), c && (saved(), reloadDetail()))} />
 {:else if sheet === 'more'}
   <Sheet title="更多" onclose={() => (sheet = null)} width={420}>
     <div class="menu">
@@ -1233,6 +1246,7 @@
       {/if}
       {#if day}<button onclick={() => ((sheet = null), showDay())}><Calendar size={18} />在时间轴上看这一天</button>{/if}
       {#if gps}<button onclick={() => ((sheet = null), showMap())}><MapPin size={18} />在地图上查看</button>{/if}
+      <button onclick={() => (sheet = 'edit')}><CalendarClock size={18} />修改时间和位置…</button>
       <button onclick={() => (sheet = 'album')}><BookImage size={18} />加入相册…</button>
       {#if a}<button onclick={() => hide(!a.hidden)}>{#if a.hidden}<Eye size={18} />恢复显示{:else}<EyeOff size={18} />隐藏（不再出现在时间轴、地图和搜索里）{/if}</button>{/if}
     </div>
@@ -1339,6 +1353,9 @@
   /* Facts that lead somewhere (that day, same camera, the place): quiet dotted underline, accent on hover. */
   .jump { display: inline; background: none; border: 0; border-radius: 4px; padding: 0; color: inherit; font-size: inherit; text-align: left; white-space: normal;
     text-decoration: underline dotted var(--faint); text-underline-offset: 4px; }
+  .pen { display: inline-flex; width: 24px; height: 24px; padding: 0; margin: -5px 0 -5px 4px; border: 0; background: none; color: var(--muted); vertical-align: middle; }
+  .pen:hover { color: var(--accent); }
+  :global(.compact) .pen { width: 36px; height: 36px; margin: -10px 0 -10px 4px; }
   .jump.muted { color: var(--muted); }
   .jump:hover:not(:disabled) { background: none; color: var(--accent); text-decoration-style: solid; text-decoration-color: currentColor; }
   .jump:active:not(:disabled) { transform: none; }
