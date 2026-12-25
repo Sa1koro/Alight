@@ -4,7 +4,9 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use alight_core::paths;
 use anyhow::Result;
@@ -99,7 +101,55 @@ fn suggestions(mut stacks: Vec<Stack>) -> Family {
     }
 }
 
-pub fn page(conn: &Connection, mounts: &HashMap<i64, PathBuf>, offset: i64, limit: i64) -> Result<Value> {
+/// The sorted families of one computation. Paging through them reuses it, so turning a page
+/// does not re-read every duplicate in the library; the page asks for a new one (`fresh`) when
+/// it opens or the library changed, and file operations drop it.
+struct Snapshot {
+    key: String,
+    made: Instant,
+    total: usize,
+    wasted: i64,
+    groups: Vec<Value>,
+}
+
+static SNAPSHOT: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
+const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(600);
+
+/// Forget the families computed last (after a file operation changed the library).
+pub fn invalidate() {
+    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn page(
+    conn: &Connection,
+    db: &Path,
+    mounts: &HashMap<i64, PathBuf>,
+    offset: i64,
+    limit: i64,
+    fresh: bool,
+) -> Result<Value> {
+    let mut ids: Vec<_> = mounts.iter().map(|(id, m)| format!("{id}={}", m.display())).collect();
+    ids.sort();
+    let key = format!("{}|{}", db.display(), ids.join(";"));
+    let cached = SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .filter(|s| !fresh && s.key == key && s.made.elapsed() < SNAPSHOT_MAX_AGE);
+    let snap = match cached {
+        Some(s) => s,
+        None => {
+            let s = Arc::new(compute(conn, mounts, key)?);
+            *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+            s
+        }
+    };
+    let start = (offset.max(0) as usize).min(snap.total);
+    let end = (start + limit.clamp(1, 500) as usize).min(snap.total);
+    Ok(json!({"total": snap.total, "wasted_bytes": snap.wasted, "groups": &snap.groups[start..end]}))
+}
+
+fn compute(conn: &Connection, mounts: &HashMap<i64, PathBuf>, key: String) -> Result<Snapshot> {
     // Include unmatched companions and sidecars in the same snapshot as the
     // duplicated files, so the page describes exactly what will be planned.
     let mut stmt = conn.prepare(
@@ -193,11 +243,13 @@ pub fn page(conn: &Connection, mounts: &HashMap<i64, PathBuf>, offset: i64, limi
         }
     }
     families.sort_by_key(|g| (Reverse(g.bytes), g.id));
-    let total = families.len();
-    let wasted = families.iter().map(|g| g.bytes).sum::<i64>();
-    let start = (offset.max(0) as usize).min(total);
-    let end = (start + limit.clamp(1, 500) as usize).min(total);
-    Ok(json!({"total": total, "wasted_bytes": wasted, "groups": &families[start..end]}))
+    Ok(Snapshot {
+        key,
+        made: Instant::now(),
+        total: families.len(),
+        wasted: families.iter().map(|g| g.bytes).sum::<i64>(),
+        groups: families.iter().map(serde_json::to_value).collect::<Result<_, _>>()?,
+    })
 }
 
 #[cfg(test)]
@@ -231,11 +283,33 @@ mod tests {
         c
     }
 
+    // The snapshot is shared by the whole process.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
-    fn paging_keeps_pairs_and_related_partial_copies_together() {
+    fn paging_reuses_one_computation_until_a_fresh_one_is_asked_for() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let c = fixture();
         let mounts = HashMap::from([(1, PathBuf::from("A")), (2, PathBuf::from("B"))]);
-        let first = page(&c, &mounts, 0, 1).unwrap();
+        assert_eq!(page(&c, Path::new("reuse"), &mounts, 0, 1, true).unwrap()["total"], 2);
+        c.execute_batch("UPDATE file SET state = 'missing' WHERE asset_id = 2;").unwrap();
+        // The next page belongs to the same listing as the first one.
+        assert_eq!(page(&c, Path::new("reuse"), &mounts, 1, 1, false).unwrap()["total"], 2);
+        // Another drive set or library is never served from it.
+        let one = HashMap::from([(1, PathBuf::from("A"))]);
+        assert_eq!(page(&c, Path::new("reuse"), &one, 0, 1, false).unwrap()["wasted_bytes"], 0);
+        assert_eq!(page(&c, Path::new("reuse"), &mounts, 0, 1, true).unwrap()["total"], 1);
+        invalidate();
+        c.execute_batch("UPDATE file SET state = 'present' WHERE asset_id = 2;").unwrap();
+        assert_eq!(page(&c, Path::new("reuse"), &mounts, 0, 1, false).unwrap()["total"], 2);
+    }
+
+    #[test]
+    fn paging_keeps_pairs_and_related_partial_copies_together() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let c = fixture();
+        let mounts = HashMap::from([(1, PathBuf::from("A")), (2, PathBuf::from("B"))]);
+        let first = page(&c, Path::new("t"), &mounts, 0, 1, true).unwrap();
         assert_eq!(first["total"], 2);
         assert_eq!(first["wasted_bytes"], 40_508_100);
         let pair = &first["groups"][0]["stacks"];
@@ -244,7 +318,7 @@ mod tests {
         assert_eq!(pair[0]["files"][2]["sidecar"], true);
         assert_eq!(pair[0]["suggested_keep"], true);
         assert_eq!(pair[1]["suggested_keep"], false);
-        let second = page(&c, &mounts, 1, 1).unwrap();
+        let second = page(&c, Path::new("t"), &mounts, 1, 1, true).unwrap();
         let live = &second["groups"][0]["stacks"];
         assert_eq!(live.as_array().unwrap().len(), 3);
         assert_eq!(live[0]["asset_id"], 3);
@@ -255,20 +329,21 @@ mod tests {
 
     #[test]
     fn stale_hashes_unique_originals_and_offline_copies_are_not_suggested() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let c = fixture();
         let mut mounts = HashMap::from([(1, PathBuf::from("A"))]);
-        assert_eq!(page(&c, &mounts, 0, 10).unwrap()["wasted_bytes"], 0);
+        assert_eq!(page(&c, Path::new("t"), &mounts, 0, 10, true).unwrap()["wasted_bytes"], 0);
         mounts.insert(2, PathBuf::from("B"));
         c.execute_batch(
             "UPDATE file SET content_hash = NULL WHERE id = 4;
                          UPDATE file SET state = 'missing' WHERE id = 9;",
         )
         .unwrap();
-        let result = page(&c, &mounts, 0, 10).unwrap();
+        let result = page(&c, Path::new("t"), &mounts, 0, 10, true).unwrap();
         assert_eq!(result["wasted_bytes"], 8000);
         assert_eq!(result["groups"][0]["stacks"][0]["blocked"], "c.mov 仅此一份可用");
         c.execute_batch("UPDATE file SET content_hash = 'changed' WHERE id = 3;")
             .unwrap();
-        assert_eq!(page(&c, &mounts, 0, 10).unwrap()["total"], 1);
+        assert_eq!(page(&c, Path::new("t"), &mounts, 0, 10, true).unwrap()["total"], 1);
     }
 }

@@ -6,12 +6,12 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
-use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::dates::{self, DateInputs, ResolvedDate};
+use crate::gate::OpsGate;
 use crate::db::{self, now};
 use crate::grouping::{self, FileRow};
 use crate::media::MediaClass;
@@ -25,8 +25,8 @@ pub struct Library {
     pub db_path: PathBuf,
     pub cache_dir: PathBuf,
     pub progress: Arc<Progress>,
-    /// Keep scans and background renders from observing a file operation midway through a move.
-    pub(crate) ops_lock: Mutex<()>,
+    /// File operations hold it exclusively; indexing holds it shared one slice at a time.
+    pub(crate) ops_gate: Arc<OpsGate>,
     /// ExifTool kept open for on-demand reads (viewer info panel).
     exif: Mutex<Option<ExifTool>>,
 }
@@ -39,6 +39,32 @@ pub struct RootInfo {
     pub online: bool,
     pub files: i64,
     pub last_scan_at: Option<String>,
+}
+
+/// The file is no longer where a background read looked for it, because a file operation
+/// moved it in the meantime. Its result then is not a failure; it is read again later.
+fn moved_since(conn: &Connection, mounts: &HashMap<i64, PathBuf>, file_id: i64, used: &Path) -> Result<bool> {
+    let now: Option<(i64, String)> = conn
+        .query_row("SELECT volume_id, rel_path FROM file WHERE id = ?1", [file_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    Ok(match now {
+        Some((vid, rel)) => mounts.get(&vid).is_none_or(|m| paths::join(m, &rel) != used),
+        None => true,
+    })
+}
+
+/// Like `moved_since`, for the primary file of an asset.
+fn primary_moved_since(conn: &Connection, mounts: &HashMap<i64, PathBuf>, asset_id: i64, used: &Path) -> Result<bool> {
+    let file: Option<i64> = conn
+        .query_row("SELECT primary_file_id FROM asset WHERE id = ?1", [asset_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    match file {
+        Some(id) => moved_since(conn, mounts, id, used),
+        None => Ok(true),
+    }
 }
 
 /// Move user edits to the surviving asset in the same transaction as the file bindings.
@@ -91,7 +117,7 @@ impl Library {
             db_path: dir.join("library.db"),
             cache_dir: dir.join("cache"),
             progress: Arc::new(Progress::default()),
-            ops_lock: Mutex::new(()),
+            ops_gate: Arc::default(),
             exif: Mutex::new(None),
         };
         std::fs::create_dir_all(&lib.cache_dir)?;
@@ -241,7 +267,6 @@ impl Library {
     /// Like `run_pipeline`, but only walks the given library folders (e.g. one just added).
     /// Later stages only ever touch files that are new or changed, wherever they are.
     pub fn run_pipeline_for(&self, only_roots: Option<&[i64]>) -> Result<()> {
-        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
         let p = &self.progress;
         let mut conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
@@ -277,6 +302,7 @@ impl Library {
                     rel_root: rel,
                 },
                 p,
+                &self.ops_gate,
             )?;
             p.note(format!(
                 "{}: {} 个文件，新增 {}，有变化 {}，被移动或改名 {}，消失 {}",
@@ -308,6 +334,7 @@ impl Library {
             if p.cancelled() {
                 return Ok(());
             }
+            let _shared = self.ops_gate.shared();
             self.regroup_dir(&mut conn, mounts.get(vid).map(PathBuf::as_path), *vid, dir)?;
             p.inc(1);
         }
@@ -333,7 +360,7 @@ impl Library {
         }
 
         // 5. Exact duplicates.
-        let n = dedupe::run(&mut conn, &mounts, p)?;
+        let n = dedupe::run(&mut conn, &mounts, p, Some(&self.ops_gate))?;
         lap("查重");
         p.note(format!("完全相同的重复文件: {n} 组"));
         Ok(())
@@ -401,6 +428,7 @@ impl Library {
             let batches = batches.clone();
             let tx = tx.clone();
             let progress = self.progress.clone();
+            let gate = self.ops_gate.clone();
             handles.push(std::thread::spawn(move || {
                 let mut et = match ExifTool::spawn() {
                     Ok(e) => e,
@@ -413,7 +441,10 @@ impl Library {
                     let next = batches.lock().unwrap().next();
                     let Some(batch) = next else { break };
                     let paths: Vec<PathBuf> = batch.iter().map(|(_, p)| p.clone()).collect();
-                    let res = et.read_index(&paths);
+                    let res = {
+                        let _shared = gate.shared();
+                        et.read_index(&paths)
+                    };
                     if res.is_err() {
                         // Restart a crashed ExifTool and carry on.
                         if let Ok(e) = ExifTool::spawn() {
@@ -440,7 +471,7 @@ impl Library {
                             .execute(params![id, num.to_string()])?;
                             t.prepare_cached("UPDATE file SET meta_status = 'ok' WHERE id = ?1")?
                                 .execute([id])?;
-                        } else {
+                        } else if !moved_since(&t, mounts, *id, path)? {
                             t.prepare_cached("UPDATE file SET meta_status = 'failed' WHERE id = ?1")?
                                 .execute([id])?;
                         }
@@ -448,8 +479,10 @@ impl Library {
                 }
                 Err(e) => {
                     p.error(format!("ExifTool 读取失败: {e}"));
-                    for (id, _) in &batch {
-                        t.execute("UPDATE file SET meta_status = 'failed' WHERE id = ?1", [id])?;
+                    for (id, path) in &batch {
+                        if !moved_since(&t, mounts, *id, path)? {
+                            t.execute("UPDATE file SET meta_status = 'failed' WHERE id = ?1", [id])?;
+                        }
                     }
                 }
             }
@@ -463,6 +496,7 @@ impl Library {
                 });
                 if left == Some(0) {
                     remaining.remove(&key);
+                    let _shared = self.ops_gate.shared();
                     self.regroup_dir(conn, mounts.get(&key.0).map(PathBuf::as_path), key.0, &key.1)?;
                 }
             }
@@ -473,6 +507,7 @@ impl Library {
         // Folders left incomplete (cancelled, or a worker died) still get their partial metadata.
         if !p.cancelled() {
             for (vid, dir) in remaining.into_keys() {
+                let _shared = self.ops_gate.shared();
                 self.regroup_dir(conn, mounts.get(&vid).map(PathBuf::as_path), vid, &dir)?;
             }
         }
@@ -746,40 +781,43 @@ impl Library {
         p.set_stage("生成缩略图", jobs.len() as u64);
         metadata::set_pool_keep(rayon::current_num_threads());
         let mut failed = 0u64;
-        for chunk in jobs.chunks(128) {
-            if p.cancelled() {
-                break;
-            }
-            let results: Vec<(i64, Result<String>)> = chunk
-                .par_iter()
-                .map(|(asset_id, src)| {
-                    let out = thumbs::cache_path(&self.cache_dir, "thumbs", *asset_id);
-                    let r = self.render_thumb(&src.as_source(), &out);
-                    p.inc(1);
-                    (*asset_id, r)
-                })
-                .collect();
-            let tx = conn.transaction()?;
-            for (id, r) in results {
-                match r {
-                    Ok(rel) => {
-                        tx.execute(
-                            "UPDATE asset SET thumb_status = 'ok', thumb_path = ?2, thumb_error = NULL WHERE id = ?1",
-                            params![id, rel],
-                        )?;
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        tracing::debug!("thumbnail failed for asset {id}: {e:#}");
-                        tx.execute(
-                            "UPDATE asset SET thumb_status = 'failed', thumb_error = ?2 WHERE id = ?1",
-                            params![id, short_error(&e)],
-                        )?;
+        self.ops_gate.clone().sliced(
+            &jobs,
+            128,
+            || p.cancelled(),
+            |(asset_id, src)| {
+                let out = thumbs::cache_path(&self.cache_dir, "thumbs", *asset_id);
+                let r = self.render_thumb(&src.as_source(), &out);
+                p.inc(1);
+                r
+            },
+            |results| {
+                let tx = conn.transaction()?;
+                for (i, r) in results {
+                    let (id, src) = &jobs[i];
+                    match r {
+                        Ok(rel) => {
+                            tx.execute(
+                                "UPDATE asset SET thumb_status = 'ok', thumb_path = ?2, thumb_error = NULL WHERE id = ?1",
+                                params![id, rel],
+                            )?;
+                        }
+                        // Moved by a file operation in the meantime: stays pending for the next round.
+                        Err(_) if primary_moved_since(&tx, mounts, *id, &src.path)? => {}
+                        Err(e) => {
+                            failed += 1;
+                            tracing::debug!("thumbnail failed for asset {id}: {e:#}");
+                            tx.execute(
+                                "UPDATE asset SET thumb_status = 'failed', thumb_error = ?2 WHERE id = ?1",
+                                params![id, short_error(&e)],
+                            )?;
+                        }
                     }
                 }
-            }
-            tx.commit()?;
-        }
+                tx.commit()?;
+                Ok(())
+            },
+        )?;
         metadata::set_pool_keep(2);
         if failed > 0 {
             p.note(format!(
@@ -792,7 +830,6 @@ impl Library {
     /// Only the thumbnail stage: makes every thumbnail that is waiting (after a decoder change,
     /// a cleared cache, a rebuild request or an earlier pass that did not finish).
     pub fn run_thumbnails(&self) -> Result<()> {
-        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn()?;
         let mounts = self.refresh_volumes(&conn)?;
         let t = std::time::Instant::now();

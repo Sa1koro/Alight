@@ -12,6 +12,7 @@ pub mod db;
 pub mod dedupe;
 pub mod eagle;
 pub mod fsops;
+pub mod gate;
 pub mod grouping;
 pub mod hashing;
 pub mod library;

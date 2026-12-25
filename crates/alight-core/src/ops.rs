@@ -254,6 +254,9 @@ struct Item {
     aside_rel: Option<String>,
     aside_dst_rel: Option<String>,
     hash: Option<String>,
+    /// Temporary copy of an earlier attempt (cross-drive move): name and disk file ID.
+    partial_rel: Option<String>,
+    partial_id: Option<String>,
 }
 
 // For quarantine renames only, NULL is a legacy plan: recheck the duplicate
@@ -369,14 +372,48 @@ fn ensure_parent(p: &Path) -> Result<()> {
     Ok(())
 }
 
-fn partial_path(dst: &Path, item: i64) -> PathBuf {
-    // An interrupted attempt may have left a file behind. Always create a new
-    // one exclusively rather than deleting or trusting a pre-existing path.
+/// A new, unique name next to the target for the copy in progress. It is journaled before the
+/// file is created exclusively, so a later attempt knows which leftover file is its own.
+fn partial_rel(dst_rel: &str, item: i64) -> String {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    dst.with_file_name(format!(".{item}-{nonce}.alight-partial"))
+    let name = format!(".{item}-{nonce}{PARTIAL_SUFFIX}");
+    match paths::parent_rel(dst_rel) {
+        "" => name,
+        dir => format!("{dir}/{name}"),
+    }
+}
+
+const PARTIAL_SUFFIX: &str = ".alight-partial";
+
+/// Remove the temporary copy that an interrupted attempt of this item left on the target
+/// drive. Only the journaled file, still a plain local file of at most the source's size and,
+/// where its disk ID was journaled, the same file. Anything else stays where it is.
+fn remove_stale_partial(conn: &Connection, mounts: &HashMap<i64, PathBuf>, it: &Item) -> Result<()> {
+    let Some(rel) = it.partial_rel.as_deref().filter(|r| r.ends_with(PARTIAL_SUFFIX)) else {
+        return Ok(());
+    };
+    let Some(mount) = it.dst_volume_id.and_then(|v| mounts.get(&v)) else {
+        return Ok(());
+    };
+    let path = paths::join(mount, rel);
+    if let Ok(md) = std::fs::symlink_metadata(&path) {
+        let ours = md.is_file()
+            && !volume::is_cloud_placeholder(&md)
+            && md.len() as i64 <= it.size
+            && it.partial_id.as_ref().is_none_or(|id| volume::file_id(&path, &md).as_ref() == Some(id));
+        if !ours {
+            return Ok(());
+        }
+        std::fs::remove_file(&path).with_context(|| format!("无法删除上次中断留下的临时副本 {}", path.display()))?;
+    }
+    conn.execute(
+        "UPDATE operation_item SET partial_rel = NULL, partial_id = NULL WHERE id = ?1",
+        [it.id],
+    )?;
+    Ok(())
 }
 
 /// Where a file goes when set aside by operation `op`: the quarantine folder inside the
@@ -829,13 +866,21 @@ impl Library {
         self.execute_locked(op, confirm_permanent_delete)
     }
 
-    fn lock_operation(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+    /// Indexing may be running: it steps aside at its next slice (see `gate`), so an operation
+    /// waits seconds, not until the scan has finished.
+    fn lock_operation(&self) -> Result<std::sync::RwLockWriteGuard<'_, ()>> {
+        self.ops_gate.exclusive()
+    }
+
+    /// Keep duplicate groups in step with the new layout. While indexing runs, its own pass
+    /// hashes new files; reading them here would hold the operation for as long as that takes.
+    fn dedupe_after_op(&self, conn: &mut Connection, mounts: &HashMap<i64, PathBuf>) -> Result<()> {
         if self.progress.snapshot().running {
-            bail!("正在扫描，请等扫描结束后再执行");
+            dedupe::rebuild_groups(conn)?;
+        } else {
+            dedupe::run(conn, mounts, &self.progress, None)?;
         }
-        self.ops_lock
-            .lock()
-            .map_err(|_| anyhow::anyhow!("文件操作异常中断，请重新启动后重试"))
+        Ok(())
     }
 
     fn execute_locked(&self, op: i64, confirm_permanent_delete: bool) -> Result<OpView> {
@@ -882,7 +927,7 @@ impl Library {
                 "UPDATE operation SET status = ?2, finished_at = ?3 WHERE id = ?1",
                 params![op, if failed == 0 { "done" } else { "partial" }, now()],
             )?;
-            dedupe::run(&mut conn, &mounts, &self.progress)?;
+            self.dedupe_after_op(&mut conn, &mounts)?;
             return self.op_view(op);
         }
         conn.execute("UPDATE operation SET status = 'running' WHERE id = ?1", [op])?;
@@ -890,7 +935,7 @@ impl Library {
         let items: Vec<Item> = {
             let mut st = conn.prepare(
                 "SELECT id, file_id, volume_id, src_rel, dst_rel, size, mtime, status, action, dst_volume_id,
-                        aside_rel, aside_dst_rel, hash
+                        aside_rel, aside_dst_rel, hash, partial_rel, partial_id
                  FROM operation_item WHERE operation_id = ?1 AND status IN ('planned', 'in_progress') ORDER BY seq",
             )?;
             let rows = st.query_map([op], |r| {
@@ -907,6 +952,8 @@ impl Library {
                     dst_volume_id: r.get(9)?,
                     aside_rel: r.get(10)?,
                     aside_dst_rel: r.get(11)?,
+                    partial_rel: r.get(13)?,
+                    partial_id: r.get(14)?,
                     hash: r.get(12)?,
                 })
             })?;
@@ -1009,7 +1056,7 @@ impl Library {
                 )?;
                 tx.execute(
                     "UPDATE file SET volume_id = ?2, rel_path = ?3, dir_rel = ?4, name = ?5, stem_lower = ?6, state = ?7,
-                       root_id = COALESCE(?8, root_id), file_id = COALESCE(?9, file_id) WHERE id = ?1",
+                       root_id = COALESCE(?8, root_id), file_id = COALESCE(?9, file_id), seen_scan = 1 WHERE id = ?1",
                     params![fid, new_vid, new_rel, dir, name, stem, state, root, disk_id],
                 )?;
                 dirty.insert((old_vid, old_dir));
@@ -1041,7 +1088,7 @@ impl Library {
                 self.regroup_dir(&mut conn, mounts.get(vid).map(PathBuf::as_path), *vid, dir)?;
             }
         }
-        dedupe::run(&mut conn, &mounts, &self.progress)?;
+        self.dedupe_after_op(&mut conn, &mounts)?;
         self.op_view(op)
     }
 
@@ -1098,6 +1145,7 @@ impl Library {
         let dst = paths::join(dst_mount, &it.dst_rel);
 
         if it.status == "in_progress" {
+            remove_stale_partial(conn, mounts, it)?;
             match (src.exists(), aside.exists(), dst.exists()) {
                 (has_source, has_aside, true) if has_source != has_aside => {
                     let original = if has_source { &src } else { &aside };
@@ -1129,13 +1177,30 @@ impl Library {
         ensure_parent(&dst)?;
         ensure_parent(&aside)?;
         journal(conn, it.id, "in_progress")?;
-        let tmp = partial_path(&dst, it.id);
-        let staged = fsops::stage_copy(&src, &tmp).context("复制失败")?;
+        let tmp_rel = partial_rel(&it.dst_rel, it.id);
+        conn.execute(
+            "UPDATE operation_item SET partial_rel = ?2, partial_id = NULL WHERE id = ?1",
+            params![it.id, tmp_rel],
+        )?;
+        let tmp = paths::join(dst_mount, &tmp_rel);
+        let staged = fsops::stage_copy_journaled(&src, &tmp, |disk_id| {
+            conn.execute(
+                "UPDATE operation_item SET partial_id = ?2 WHERE id = ?1",
+                params![it.id, disk_id],
+            )
+            .map(|_| ())
+            .map_err(std::io::Error::other)
+        })
+        .context("复制失败")?;
         conn.execute(
             "UPDATE operation_item SET hash = ?2 WHERE id = ?1",
             params![it.id, staged.hash],
         )?;
         staged.publish(&dst).context("无法放到目标位置")?;
+        conn.execute(
+            "UPDATE operation_item SET partial_rel = NULL, partial_id = NULL WHERE id = ?1",
+            [it.id],
+        )?;
         fsops::rename_noreplace(&src, &aside).context("复制完成，但无法把原文件移入隔离区")?;
         Ok(Outcome::Done)
     }

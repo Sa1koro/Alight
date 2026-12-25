@@ -140,7 +140,9 @@ export const api = {
   moveStorage: (path: string) =>
     req('/api/storage/move', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path }) }),
   cancel: () => req('/api/scan/cancel', { method: 'POST' }),
-  duplicates: (offset = 0) => req<DuplicatePage>(`/api/duplicates?stacked=true&offset=${offset}&limit=100`),
+  // `fresh`: compute the families again; otherwise turning a page reuses the server's last listing.
+  duplicates: (offset = 0, fresh = false) =>
+    req<DuplicatePage>(`/api/duplicates?stacked=true&offset=${offset}&limit=100${fresh ? '&fresh=true' : ''}`),
   mapOverview: (q: string, signal: AbortSignal) => req<MapOverview | MapPoint[]>(`/api/map/points?overview=1&${q}`, { signal }),
   mapClusters: (q: string, bounds: MapBounds, zoom: number, signal: AbortSignal) =>
     req<MapCluster[]>(`/api/map/points?view=${bounds.join(',')}&zoom=${zoom}&${q}`, { signal }),

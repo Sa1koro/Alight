@@ -1038,3 +1038,104 @@ fn purge_that_hits_an_error_is_closed_and_can_be_planned_again() {
     assert!(qc.is_file());
     assert!(f.media.join("a/dup.png").is_file());
 }
+
+#[test]
+fn operations_run_while_indexing_and_the_scan_keeps_moved_files() {
+    let f = setup();
+    // Many new files, so the next indexing run takes a while.
+    for d in 0..20 {
+        for n in 0..60 {
+            png(&f.media.join(format!("bulk{d:02}/{n:03}.png")), [d as u8, n as u8, 7]);
+        }
+    }
+    let solo = file_id(&f.lib, "a/solo.png");
+    let asset = asset_of(&f.lib, solo);
+    let plan = f.lib.plan_move(&[asset], &f.media.join("bulk19"), None).unwrap();
+
+    std::thread::scope(|s| {
+        assert!(f.lib.progress.try_start());
+        let scan = s.spawn(|| {
+            f.lib.run_pipeline().unwrap();
+            f.lib.progress.finish();
+        });
+        // A background task no longer turns the operation away.
+        let done = f.lib.execute_op(plan.id).unwrap();
+        assert_eq!(done.status, "done", "{:?}", done.items);
+        scan.join().unwrap();
+    });
+    assert!(f.media.join("bulk19/solo.png").exists());
+    run(&f.lib);
+    let c = f.lib.conn().unwrap();
+    let (state, rel, asset_now): (String, String, i64) = c
+        .query_row("SELECT state, rel_path, asset_id FROM file WHERE id = ?1", [solo], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!((state.as_str(), rel.ends_with("bulk19/solo.png")), ("present", true));
+    assert_eq!(asset_now, asset, "the moved file keeps its asset");
+    let rows: i64 = c
+        .query_row("SELECT COUNT(*) FROM file WHERE rel_path LIKE '%solo.png' AND state = 'present'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 2, "bulk19/solo.png and sorted/solo.png, no duplicate row");
+}
+
+#[test]
+fn moved_files_count_as_seen_by_a_scan_in_progress() {
+    let f = setup();
+    let solo = file_id(&f.lib, "a/solo.png");
+    let plan = f.lib.plan_move(&[asset_of(&f.lib, solo)], &f.media.join("b"), None).unwrap();
+    // What a scan does when it starts.
+    f.lib.conn().unwrap().execute("UPDATE file SET seen_scan = 0", []).unwrap();
+    f.lib.execute_op(plan.id).unwrap();
+    let seen: i64 = f
+        .lib
+        .conn()
+        .unwrap()
+        .query_row("SELECT seen_scan FROM file WHERE id = ?1", [solo], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seen, 1);
+}
+
+#[test]
+fn an_interrupted_cross_drive_copy_removes_only_its_own_temporary_file() {
+    let CrossDrive { b, lib, .. } = &cross_drive(true);
+    let asset = asset_of(lib, file_id(lib, "trip/p.png"));
+    let plan = lib.plan_move(&[asset], &b.join("sorted"), None).unwrap();
+    assert_eq!(plan.items.len(), 2);
+    let c = lib.conn().unwrap();
+    let items: Vec<(i64, String)> = {
+        let mut st = c
+            .prepare("SELECT id, dst_rel FROM operation_item WHERE operation_id = ?1 ORDER BY seq")
+            .unwrap();
+        st.query_map([plan.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    // What a crash in the middle of copying leaves: a half-written temporary file whose name
+    // was journaled. For the first item the crash came before its disk ID was journaled; the
+    // second item's journaled ID does not match the file found there, so it is not ours.
+    let mut leftovers = Vec::new();
+    for (n, (id, dst_rel)) in items.iter().enumerate() {
+        let dir = dst_rel.rsplit_once('/').map_or("", |(d, _)| d);
+        let rel = format!("{dir}/.{id}-1.alight-partial");
+        leftovers.push((*id, rel, n == 1));
+    }
+    // dst_rel is relative to the drive, and every target is in b/sorted.
+    let mount = |rel: &str| -> PathBuf { b.join("sorted").join(rel.rsplit('/').next().unwrap()) };
+    for (id, rel, foreign) in &leftovers {
+        std::fs::write(mount(rel), b"half").unwrap();
+        c.execute(
+            "UPDATE operation_item SET status = 'in_progress', partial_rel = ?2, partial_id = ?3 WHERE id = ?1",
+            rusqlite::params![id, rel, foreign.then_some("not-this-file")],
+        )
+        .unwrap();
+    }
+    c.execute("UPDATE operation SET status = 'running' WHERE id = ?1", [plan.id]).unwrap();
+    assert_eq!(lib.recover_ops().unwrap(), vec![plan.id]);
+    let view = lib.op_view(plan.id).unwrap();
+    assert_eq!(view.status, "done", "{:?}", view.items);
+    assert!(b.join("sorted/p.png").is_file() && b.join("sorted/p.png.json").is_file());
+    assert!(!mount(&leftovers[0].1).exists(), "our own leftover is removed");
+    assert!(mount(&leftovers[1].1).exists(), "a file that is not ours stays");
+}

@@ -48,6 +48,16 @@ pub fn copy_verified(src: &Path, tmp: &Path) -> io::Result<String> {
 }
 
 pub(crate) fn stage_copy<'a>(src: &Path, tmp: &'a Path) -> io::Result<StagedCopy<'a>> {
+    stage_copy_journaled(src, tmp, |_| Ok(()))
+}
+
+/// Like `stage_copy`; `created` receives the new file's disk ID before any data is written,
+/// so the caller can journal it. If it fails, the empty file is removed again.
+pub(crate) fn stage_copy_journaled<'a>(
+    src: &Path,
+    tmp: &'a Path,
+    created: impl FnOnce(Option<&str>) -> io::Result<()>,
+) -> io::Result<StagedCopy<'a>> {
     let mut r = File::open(src)?;
     let modified = r.metadata()?.modified()?;
     let mut options = OpenOptions::new();
@@ -63,6 +73,7 @@ pub(crate) fn stage_copy<'a>(src: &Path, tmp: &'a Path) -> io::Result<StagedCopy
         disk_id: volume::file_id(tmp, &file.metadata()?),
         hash: String::new(),
     };
+    created(staged.disk_id.as_deref())?;
     // Drop the write handle before the cleanup guard, also on an early error.
     let mut w = file;
     let mut h = blake3::Hasher::new();
